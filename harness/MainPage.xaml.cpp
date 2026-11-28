@@ -2452,7 +2452,8 @@ void MainPage::SignalNavigationCancellation()
     }
 }
 
-void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup)
+void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup,
+                          TabViewport savedViewport)
 {
     HoldDisplayAwake();
     m_selectingEndpoint = false;
@@ -2553,7 +2554,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
 
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
     m_navigationCancelled = cancelled;
-    WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq, cancelled]() {
+    WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq, cancelled, savedViewport]() {
         if (cancelled->load(std::memory_order_relaxed)) return;
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         // Apotheosis (crash fix, 0.1.9.49): read the viewport ONCE, here, and use that one pair for
@@ -2563,6 +2564,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
         NoteEngineFrameSize(ew, eh);   // all three calls below set the engine's viewport to it
         int rc = -999;
         bool contentHandled = false;
+        float restoredScale = 0.0f;
         bool loadOk = false;   // 网络加载是否真成功(区别于错误页渲染成功),决定是否进历史
         bool sessionActive = false;   // 是否建立了引擎常驻会话(决定点击转发/翻页按钮)
         int comp = 0;                 // 本页合成是否在跑(根图层已附)→ UI 侧据此选 GPU 面/软件面
@@ -2609,6 +2611,21 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                     char fu[1024] = "";
                     if (WebCoreGetUrl(fu, sizeof fu) > 0 && fu[0])
                         finalUrl = Utf8ToWide(fu);
+                    if (savedViewport.scale > 0 && (finalUrl.empty() || finalUrl == Utf8ToWide(surl))
+                        && !IsNavigationCancelled(cancelled.get())) {
+                        if (savedViewport.scale == 1.0f
+                            || WebCoreSetPageScale(savedViewport.scale, 0, 0, rgba->data()) == 0) {
+                            restoredScale = savedViewport.scale;
+                            int x = 0, y = 0, viewWidth = 0, viewHeight = 0;
+                            if (savedViewport.width > 0 && savedViewport.height > 0
+                                && WebCoreGetScrollState(&x, &y, nullptr, nullptr, &viewWidth, &viewHeight) == 0
+                                && viewWidth == savedViewport.width && viewHeight == savedViewport.height
+                                && (x != savedViewport.scrollX || y != savedViewport.scrollY)) {
+                                WebCoreScrollBy(savedViewport.scrollX - x, savedViewport.scrollY - y,
+                                    rgba->data());
+                            }
+                        }
+                    }
                 } else if (netRc == WEBCORE_LOAD_HANDLED) {
                     contentHandled = true;
                 } else {
@@ -2643,7 +2660,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
         bool ok = (rc == 0);   // 渲染是否成功(决定是否贴图)
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, contentHandled, comp, links, staticHtml, mySeq, cancelled]() {
+                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, contentHandled, restoredScale, comp, links, staticHtml, mySeq, cancelled]() {
                     MainPage^ s = self.Get();
                     if (!s) return;
                     if (s->m_opSeq != mySeq || cancelled->load(std::memory_order_relaxed)) return;
@@ -2687,6 +2704,8 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                         s->m_pageLinks = *links;   // 存当前页链接表供点击命中
                     }
                     s->m_sessionActive = sessionActive;
+                    if (restoredScale > 0)
+                        s->m_pageScale = restoredScale;
                     // Apotheosis (review fix, 0.1.9.48): this load ran the engine's teardown, which
                     //   drops the bottom occlusion together with the session it was measured for.
                     //   Whatever the harness last sent is gone with it, so forget it and hand the
@@ -2697,7 +2716,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                     // 实时渲染:有会话则启动(让动画动、SPA 渐进挂载);无会话(主页/错误页)停。
                     s->m_lastFrameHash = 0;
                     if (sessionActive) s->StartLiveMode(); else s->StopLiveMode();
-                    s->OnNavDone(ref new String(titleCopy->c_str()), ok, loadOk);
+                    s->OnNavDone(ref new String(titleCopy->c_str()), ok, loadOk, restoredScale > 0);
                     // Apotheosis (start page, 0.1.9.52): the viewport can move while this render is in
                     //   flight, and at app start it always does - the first home render is posted from
                     //   the constructor with the compile-time default viewport, and the panel is only
@@ -2732,7 +2751,7 @@ void MainPage::AdoptFinalUrl(const std::wstring& finalUrl)
         m_navStack[m_navIndex] = finalUrl;
 }
 
-void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk)
+void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk, bool restoredZoom)
 {
     if (m_loadWatchdog) m_loadWatchdog->Stop();
     // Apotheosis: 新会话的第一帧已经呈现(GPU 面已 swapBuffers / 软件面已贴图,见调用点),
@@ -2765,7 +2784,7 @@ void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk)
         return;   // 缩放在重载后的 OnNavDone 应用,避免双重栅格
     }
     // 默认缩放:有会话且默认非 100% 时,按新尺度重栅格(复用捏合提交路径)。
-    if (m_sessionActive && m_defaultZoom != 100)
+    if (m_sessionActive && !restoredZoom && m_defaultZoom != 100)
         PinchCommit(m_defaultZoom / 100.0f, kW / 2, kH / 2);
     (void)ok;
 }
@@ -5332,7 +5351,7 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
 //   present per ~16 ms, with a fallback tick as the safety net for anything not signalled.
 void MainPage::StartLiveMode()
 {
-    if (!m_sessionActive || !m_appForeground) return;
+    if (m_pdfViewer || !m_sessionActive || !m_appForeground) return;
     if (Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible) return;
     if (ActionMenu->Visibility == Windows::UI::Xaml::Visibility::Visible) return;
     if (SettingsPage->Visibility == Windows::UI::Xaml::Visibility::Visible) return;
@@ -5727,9 +5746,9 @@ void MainPage::RebuildDrawerList()
         if (isDownloads) {
             const auto directory = LocalStateDir();
             const auto path = directory + L"\\Downloads\\" + e.title;
-            const DWORD attributes = GetFileAttributesW(path.c_str());
-            if (directory.empty() || e.title != DownloadFilename(e.title)
-                || attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            const DWORD attributes = directory.empty() || e.title != DownloadFilename(e.title)
+                ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 DrawerList->Children->Append(row);
                 continue;
             }
@@ -5842,7 +5861,8 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
         if (filename.empty()) {
             std::wstring path = uri->Path->Data();
             const size_t slash = path.find_last_of(L'/');
-            filename = path.substr(slash == std::wstring::npos ? 0 : slash + 1);
+            auto segment = ref new String(path.c_str() + (slash == std::wstring::npos ? 0 : slash + 1));
+            filename = Windows::Foundation::Uri::UnescapeComponent(segment)->Data();
         }
     } catch (...) {
         showFailure();
@@ -5879,7 +5899,16 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
     };
     std::wstring output;
     for (unsigned i = 0; i < 1000; ++i) {
-        const auto candidate = i ? stem + L"(" + std::to_wstring(i) + L")" + extension : filename;
+        std::wstring candidate = filename;
+        if (i) {
+            const auto suffix = L"(" + std::to_wstring(i) + L")" + extension;
+            if (suffix.size() >= 120)
+                break;
+            auto trimmed = stem.substr(0, 120 - suffix.size());
+            if (!trimmed.empty() && trimmed.back() >= 0xd800 && trimmed.back() <= 0xdbff)
+                trimmed.pop_back();
+            candidate = trimmed + suffix;
+        }
         const auto path = directory + L"\\" + candidate;
         if (!unavailable(path) && !unavailable(path + L".part")) {
             output = path;
@@ -5901,49 +5930,55 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
     const std::string transferUrl = ToUtf8(url);
     CoreDispatcher^ dispatcher = this->Dispatcher;
     Platform::Agile<MainPage^> self(this);
-    std::thread([dispatcher, self, transferUrl, urlText, output, filename, previewPdf, generation]() {
-        const int code = WebCoreDownload(transferUrl.c_str(), WideToUtf8(output).c_str());
-        WIN32_FILE_ATTRIBUTE_DATA attributes {};
-        const bool ok = code >= 200 && code < 300
-            && GetFileAttributesExW(output.c_str(), GetFileExInfoStandard, &attributes);
-        const auto length = (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
-        try {
-            dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
-                [self, urlText, output, filename, previewPdf, generation, ok, code, length]() {
-                    MainPage^ page = self.Get();
-                    if (!page) return;
-                    const auto staging = output + L".part";
-                    auto& active = page->m_activeDownloadPaths;
-                    active.erase(std::remove_if(active.begin(), active.end(),
-                        [&](const std::wstring& path) { return path == output || path == staging; }), active.end());
-                    if (previewPdf) {
-                        if (generation != page->m_pdfGeneration || !page->m_pdfViewer) {
-                            if (ok) DeleteFileW(output.c_str());
-                        } else if (ok) {
-                            page->LoadPdfFile(output, generation);
-                        } else {
-                            page->m_pdfStatus->Text = L8(L"无法下载 PDF", L"Could not download PDF");
+    try {
+        std::thread([dispatcher, self, transferUrl, urlText, output, filename, previewPdf, generation]() {
+            const int code = WebCoreDownload(transferUrl.c_str(), WideToUtf8(output).c_str());
+            WIN32_FILE_ATTRIBUTE_DATA attributes {};
+            const bool ok = code >= 200 && code < 300
+                && GetFileAttributesExW(output.c_str(), GetFileExInfoStandard, &attributes);
+            const auto length = (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+            try {
+                dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                    [self, urlText, output, filename, previewPdf, generation, ok, code, length]() {
+                        MainPage^ page = self.Get();
+                        if (!page) return;
+                        const auto staging = output + L".part";
+                        auto& active = page->m_activeDownloadPaths;
+                        active.erase(std::remove_if(active.begin(), active.end(),
+                            [&](const std::wstring& path) { return path == output || path == staging; }), active.end());
+                        if (previewPdf) {
+                            if (generation != page->m_pdfGeneration || !page->m_pdfViewer) {
+                                if (ok) DeleteFileW(output.c_str());
+                            } else if (ok) {
+                                page->LoadPdfFile(output, generation);
+                            } else {
+                                page->m_pdfStatus->Text = L8(L"无法下载 PDF", L"Could not download PDF");
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    const std::wstring status = ok
-                        ? W8(L"已完成  ", L"Done  ") + std::to_wstring(length / 1024) + L" KB"
-                        : W8(L"失败 (", L"Failed (") + std::to_wstring(code) + L")";
-                    Entry entry;
-                    entry.url = urlText;
-                    entry.title = filename;
-                    entry.extra = status;
-                    page->m_downloads.insert(page->m_downloads.begin(), std::move(entry));
-                    if (page->m_downloads.size() > 100) page->m_downloads.resize(100);
-                    page->SaveDownloads();
-                    page->TitleText->Text = ref new String((filename + L"  " + status).c_str());
-                    if (page->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && page->m_tab == DrawerTab::Downloads)
-                        page->RebuildDrawerList();
-                }));
-        } catch (...) {
-            if (previewPdf && ok) DeleteFileW(output.c_str());
-        }
-    }).detach();
+                        const std::wstring status = ok
+                            ? W8(L"已完成  ", L"Done  ") + std::to_wstring(length / 1024) + L" KB"
+                            : W8(L"失败 (", L"Failed (") + std::to_wstring(code) + L")";
+                        Entry entry;
+                        entry.url = urlText;
+                        entry.title = filename;
+                        entry.extra = status;
+                        page->m_downloads.insert(page->m_downloads.begin(), std::move(entry));
+                        if (page->m_downloads.size() > 100) page->m_downloads.resize(100);
+                        page->SaveDownloads();
+                        page->TitleText->Text = ref new String((filename + L"  " + status).c_str());
+                        if (page->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && page->m_tab == DrawerTab::Downloads)
+                            page->RebuildDrawerList();
+                    }));
+            } catch (...) {
+                if (previewPdf && ok) DeleteFileW(output.c_str());
+            }
+        }).detach();
+    } catch (...) {
+        m_activeDownloadPaths.pop_back();
+        m_activeDownloadPaths.pop_back();
+        showFailure();
+    }
 }
 
 void MainPage::ShowPdf(Platform::String^ url)
@@ -5952,6 +5987,8 @@ void MainPage::ShowPdf(Platform::String^ url)
     EndGesture(GestureEnd::Navigate);
     DismissKeyboardForOverlay();
     StopLiveMode();
+    m_sessionActive = false;
+    UpdateScrollFab();
     const std::wstring finalUrl(url->Data());
     if (m_interacting || !m_loading) {
         if (m_currentUrl != finalUrl) {
@@ -8380,9 +8417,21 @@ void MainPage::SaveActiveTab()
     Tab& t = m_tabs[m_activeTab];
     t.navStack = m_navStack;
     t.navIndex = m_navIndex;
-    t.currentUrl = m_currentUrl.empty() ? L"about:home" : m_currentUrl;
+    const auto url = m_currentUrl.empty() ? std::wstring(L"about:home") : m_currentUrl;
+    if (t.currentUrl != url)
+        t.viewport = {};
+    t.currentUrl = url;
     t.currentTitle = m_currentTitle;
-    t.pageScale = m_pageScale;
+    if (!m_loading && m_sessionActive && !m_pdfViewer) {
+        t.viewport = {};
+        t.viewport.scale = m_pageScale;
+        if (m_scrollStateValid && m_scrollStateScale == m_pageScale) {
+            t.viewport.scrollX = m_scrollX;
+            t.viewport.scrollY = m_scrollY;
+            t.viewport.width = m_viewW;
+            t.viewport.height = m_viewH;
+        }
+    }
 }
 
 void MainPage::RestoreTab(int i)
@@ -8398,7 +8447,6 @@ void MainPage::RestoreTab(int i)
     m_navIndex = t.navIndex;
     m_currentUrl = t.currentUrl;
     m_currentTitle = t.currentTitle;
-    m_pageScale = t.pageScale;
     // 切到该标签:作废在途、清加载锁,重载其 URL 重建单热会话。
     ++m_opSeq;
     m_interacting = false;
@@ -8411,7 +8459,7 @@ void MainPage::RestoreTab(int i)
     UrlBox->Text = ref new String(m_currentUrl == L"about:home" ? L"" : m_currentUrl.c_str());
     m_urlSyncing = false;
     ShowTabSnapshot(i);   // Apotheosis: 先贴上次离开这个标签时的画面,重载在下面跑
-    NavigateTo(ref new String(m_currentUrl.c_str()), false);
+    NavigateTo(ref new String(m_currentUrl.c_str()), false, true, t.viewport);
 }
 
 void MainPage::NewTab()

@@ -36,12 +36,20 @@ namespace Harness {
 
     // 标签(Mode A:单热会话+快照)。只有活动标签是引擎活会话;其余只存状态,切回时重载。
     // 活动标签的"实时状态"用 MainPage 现有全局成员表示;切换时与本结构互拷。
+    struct TabViewport {
+        float scale { 0.0f };
+        int scrollX { 0 };
+        int scrollY { 0 };
+        int width { 0 };
+        int height { 0 };
+    };
+
     struct Tab {
         std::vector<std::wstring> navStack;
         int navIndex { -1 };
         std::wstring currentUrl { L"about:home" };
         std::wstring currentTitle;
-        float pageScale { 1.0f };
+        TabViewport viewport;
         // Apotheosis: 切走前抓下的最后一帧(RGBA8888,kW×kH,~3 MB)。只有**非活动**标签持有;
         // 切回来时先贴出它、再让真实重载在下面跑。snapSeq 用于超出
         // 上限时丢最老的一张。
@@ -216,7 +224,8 @@ namespace Harness {
         void OnPrimaryAction(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
 
         // ---- 导航 ----
-        void NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup = true);
+        void NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup = true,
+                        TabViewport savedViewport = {});
         void UpdateNavButtons();
         void SetLoading(bool loading);
         void SignalNavigationCancellation();
@@ -238,7 +247,7 @@ namespace Harness {
         void OnPromptBoxCancel(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void AnswerActivePrompt(const char* answerUtf8);
         void OpenUrlInNewTab(const std::string& url);                              // window.open() / target=_blank
-        void OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk);
+        void OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk, bool restoredZoom = false);
         void OnLoadWatchdog(Platform::Object^ sender, Platform::Object^ e);
         // 网页点击:有会话则把点击转发到引擎(按钮/表单/链接统一走真实事件);无会话(主页)走链接表。
         void OnPageTapped(Platform::Object^ sender, Windows::UI::Xaml::Input::TappedRoutedEventArgs^ e);
