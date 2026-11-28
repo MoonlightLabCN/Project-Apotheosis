@@ -26,10 +26,10 @@ $env:MSYS2_ARG_CONV_EXCL = '/nologo;/EP;/TP'
 $env:PKG_CONFIG_PATH = "$target\lib\pkgconfig-none"
 
 if ($Mode -eq 'Engine') {
-    $sqliteVersion = '3540100'
+    $sqliteVersion = '3510300'
     $sqliteArchive = Join-Path $env:RUNNER_TEMP "sqlite-autoconf-$sqliteVersion.tar.gz"
     curl.exe --fail --silent --show-error --retry 3 --location "https://sqlite.org/2026/sqlite-autoconf-$sqliteVersion.tar.gz" --output $sqliteArchive
-    $sqliteHash = '3df4348f54f5cd0554eec6d91e1d08a70535b7b78f497b2c6f24910b5087f6ef70483c9e35fa388bd8f38483cb8d1cb84e98ccdd58b9f525a10e0cf48c8c6742'
+    $sqliteHash = '3c6fc2fbbb9d1315ac7903cb76e4f8e55335cc7439558145d550ed4cc29ddfb7dbd9af9c3153409582d56d6ce3550e9cb07462211e1eca58bfff9c6484a9b8de'
     if ((Get-FileHash $sqliteArchive -Algorithm SHA512).Hash -ne $sqliteHash) { throw 'SQLite source digest mismatch' }
     tar -xf $sqliteArchive -C $env:RUNNER_TEMP
     $sqlite = Join-Path $env:RUNNER_TEMP "sqlite-autoconf-$sqliteVersion"
@@ -39,7 +39,9 @@ if ($Mode -eq 'Engine') {
 
     $optionsFile = Join-Path $root 'WebKit\Source\cmake\OptionsWinUWP.cmake'
     $optionsText = Get-Content $optionsFile -Raw
-    $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
+    if ($optionsText.Contains('E:/Apotheosis/angle')) {
+        $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
+    }
     $bison = Get-Command win_bison,bison -ErrorAction SilentlyContinue | Select-Object -First 1
     $python = (Get-Command python).Source
     $ninja = (Get-Command ninja).Source
