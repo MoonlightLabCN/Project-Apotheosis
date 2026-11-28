@@ -1,0 +1,159 @@
+diff --git a/Source/JavaScriptCore/runtime/ScriptExecutable.cpp b/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
+index 76a66a05be..a223d4193c 100644
+--- a/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
++++ b/Source/JavaScriptCore/runtime/ScriptExecutable.cpp
+@@ -32,6 +32,9 @@
+ #include "FunctionExecutableInlines.h"
+ #include "GlobalExecutable.h"
+ #include "IsoCellSetInlines.h"
++#if defined(WK_WINUWP)
++#include "CompilationResult.h"   // Apotheosis: baseline-only JIT 配置下 JIT.h 没把定义带进来
++#endif
+ #include "JIT.h"
+ #include "JSCellInlines.h"
+ #include "JSGlobalObjectInlines.h"
+diff --git a/Source/JavaScriptCore/runtime/VM.cpp b/Source/JavaScriptCore/runtime/VM.cpp
+index 808600c421..4f2792cc71 100644
+--- a/Source/JavaScriptCore/runtime/VM.cpp
++++ b/Source/JavaScriptCore/runtime/VM.cpp
+@@ -525,7 +525,23 @@ WTF_ALLOW_UNSAFE_BUFFER_USAGE_END
+ 
+ #if ENABLE(JIT)
+     // Make sure that any stubs that the JIT is going to use are initialized in non-compilation threads.
+-    if (Options::useJIT()) {
++    // Apotheosis (WK_WINUWP): this port builds with ENABLE(JIT) (APOTHEOSIS_JIT) but runs the LLInt
++    //   interpreter by default - the runtime Options::useJIT() switch is off since 0.2.5.7. JITThunks
++    //   is not JIT-execution-specific: LLInt IC compilation (InlineCacheCompiler::
++    //   emitExplicitExceptionHandler -> VM::getCTIStub), host function stubs (VM::getHostFunction,
++    //   reached while building a window's Function prototype properties) and the intrinsic thunks
++    //   all go through jitStubs whichever tier runs. With useJIT()==false at VM construction the
++    //   object was never created, so the very first page load null-dereferenced it - the 0.2.5.x
++    //   real-device crash (pc=JSC::JITThunks::ctiStub / hostFunctionStub with this==nullptr, read
++    //   fault at 0x44 / 0x3C0 = member offsets of m_commonThunks / m_hostFunctionStubs). Create it
++    //   whenever executable memory is available so every consumer has its thunks. A failed pool
++    //   reservation still skips creation: JITThunks::initialize() patches thunk code pointers and
++    //   that is what killed 0.2.4.3 when the pool could not be reserved.
++#if defined(WK_WINUWP)
++    if (Options::useJIT() || ExecutableAllocator::singleton().isValid()) {
++#else
++    if (Options::useJIT()) {
++#endif
+         jitStubs = makeUnique<JITThunks>();
+         jitStubs->initialize(*this);
+ #if ENABLE(FTL_JIT)
+diff --git a/Source/WTF/wtf/RedBlackTree.h b/Source/WTF/wtf/RedBlackTree.h
+index 3a122a4d99..f0c4fcf4ef 100644
+--- a/Source/WTF/wtf/RedBlackTree.h
++++ b/Source/WTF/wtf/RedBlackTree.h
+@@ -286,6 +286,25 @@ public:
+         } else if (y->color() == Black)
+             removeFixup(x, xParent);
+ 
++#if defined(WK_WINUWP)
++        // Apotheosis (2026-10-22): clear the unlinked node's own child links.
++        //
++        // NodeBase::m_left / m_right are CheckedPtr (line 157-158), so an unlinked node
++        // still holds checked references to its former children. Upstream clears them only
++        // on the NEXT insert() of that same node ("x->reset()" at the top of insert), which
++        // is fine for nodes that are re-inserted - but a ScheduledTask that is removed and
++        // then destroyed (TimerBase teardown) keeps those references to the grave, and
++        // WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR reports it:
++        //   checked-ptr: ScheduledTask deleted with 1 CheckedPtr(s) outstanding (zeroed and leaked)
++        //   checked-ptr: released a CheckedPtr to an already-deleted object
++        //   signal 22 (SIGABRT)
++        // Real device, 2026-10-22 22:59:05; the release's stack names
++        // WTF::RedBlackTree<...>::insert <- RunLoop::TimerBase::start, and the deletion lands
++        // in a paint. Both branches above leave z->m_left/m_right populated: the y != z path
++        // re-points y AT z's children without releasing z's own handles. Clearing here makes
++        // removal self-contained instead of relying on a later insert() to clean up.
++        z->reset();
++#endif
+         return z;
+     }
+     
+diff --git a/Source/WTF/wtf/RunLoop.h b/Source/WTF/wtf/RunLoop.h
+index e29c37ed27..e12d388471 100644
+--- a/Source/WTF/wtf/RunLoop.h
++++ b/Source/WTF/wtf/RunLoop.h
+@@ -403,6 +403,14 @@ private:
+     bool m_pendingTasks { false };
+ #endif
+ 
++#if defined(WK_WINUWP) && USE(GENERIC_EVENT_LOOP)
++    // Apotheosis: see detachScheduledTaskWithLock() in RunLoopGeneric.cpp. The generic
++    // run loop keeps every pending timer as a node in m_schedules addressed through
++    // CheckedPtr links (m_root / m_left / m_right), so a node must never be freed while
++    // it is still linked.
++    void detachScheduledTaskWithLock(TimerBase::ScheduledTask&) WTF_REQUIRES_LOCK(m_loopLock);
++#endif
++
+ #if USE(GENERIC_EVENT_LOOP) || USE(WINDOWS_EVENT_LOOP)
+     Function<void()> m_wakeUpCallback;
+ #endif
+diff --git a/Source/WTF/wtf/generic/RunLoopGeneric.cpp b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+index 7ac74579c7..e81a0c944c 100644
+--- a/Source/WTF/wtf/generic/RunLoopGeneric.cpp
++++ b/Source/WTF/wtf/generic/RunLoopGeneric.cpp
+@@ -29,6 +29,9 @@
+ 
+ #include <wtf/ApoLoadPhase.h>
+ #include <wtf/DataLog.h>
++#if defined(WK_WINUWP)
++#include <wtf/FastMalloc.h>
++#endif
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/ProcessID.h>
+ #include <wtf/TZoneMallocInlines.h>
+@@ -296,6 +309,38 @@ void RunLoop::unscheduleWithLock(TimerBase::ScheduledTask& task)
+     }
+ }
+ 
++#if defined(WK_WINUWP)
++// Apotheosis: m_schedules holds a CheckedPtr to every node it links (m_root /
++// m_left / m_right), and WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR zeroes a freed
++// ScheduledTask. A task that is destroyed while still linked therefore leaves a
++// dangling CheckedPtr inside the tree: the next insert() (i.e. the next
++// TimerBase::start()) assigns to that link, releasing a CheckedPtr to an
++// already-deleted object. Real-device crash, 0.2.5.x, reproduced with the JIT
++// both off and on:
++//   checked-ptr: ScheduledTask deleted with 1 CheckedPtr(s) outstanding (zeroed and leaked)
++//   checked-ptr: released a CheckedPtr to an already-deleted object
++//   signal 22 (SIGABRT)
++// Stack scan of the release names WTF::RedBlackTree<...>::insert <-
++// WTF::RunLoop::TimerBase::start; the scan of the deletion lands in a paint.
++//
++// unscheduleWithLock() only unlinks when ScheduledTask::isScheduled() says so, and that
++// flag is a bookkeeping copy of tree membership, not the tree itself. Make membership
++// authoritative here: walk the (tiny) schedule tree and unlink the node if it is really
++// still there, whatever the flag claims. Called from ~TimerBase() with m_loopLock held,
++// i.e. after stopWithLock() already ran, so this is a no-op on every healthy path.
++void RunLoop::detachScheduledTaskWithLock(TimerBase::ScheduledTask& task)
++{
++    for (auto* current = m_schedules.first(); current; current = current->successor()) {
++        if (current != &task)
++            continue;
++        m_schedules.remove(&task);
++        task.setScheduled(false);
++        WTFWinUWPReportCheckedPtrDeletion("RunLoop::TimerBase::ScheduledTask(still linked in m_schedules; unlinked by ~TimerBase)", 1);
++        return;
++    }
++}
++#endif // defined(WK_WINUWP)
++
+ // Since RunLoop does not own the registered TimerBase,
+ // TimerBase and its owner should manage these lifetime.
+ RunLoop::TimerBase::TimerBase(Ref<RunLoop>&& runLoop, ASCIILiteral description)
+@@ -316,6 +361,13 @@ RunLoop::TimerBase::~TimerBase()
+         releaseAssertIsCurrent(m_runLoop);
+     Locker locker { m_runLoop->m_loopLock };
+     stopWithLock();
++#if defined(WK_WINUWP)
++    // Apotheosis: safety net - see detachScheduledTaskWithLock(). stopWithLock() only
++    // unlinks when the task's isScheduled() flag is set; if the flag and the tree ever
++    // disagree, the ScheduledTask we are about to release would stay linked in
++    // m_schedules and be freed under the tree's CheckedPtr.
++    m_runLoop->detachScheduledTaskWithLock(m_scheduledTask.get());
++#endif
+ }
+ 
+ void RunLoop::TimerBase::start(Seconds interval, bool repeating)

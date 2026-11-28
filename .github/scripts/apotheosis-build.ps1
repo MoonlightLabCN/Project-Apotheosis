@@ -34,7 +34,7 @@ if ($Mode -eq 'Engine') {
     tar -xf $sqliteArchive -C $env:RUNNER_TEMP
     $sqlite = Join-Path $env:RUNNER_TEMP "sqlite-autoconf-$sqliteVersion"
     Copy-Item "$sqlite\sqlite3.h", "$sqlite\sqlite3ext.h" "$target\include" -Force
-    & $toolchain.ClExe /nologo /c /O2 /MD /utf-8 /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DSQLITE_OS_WINRT=1 /DSQLITE_OMIT_LOAD_EXTENSION /DSQLITE_ENABLE_FTS5 "/Fo$sqlite\sqlite3.obj" "$sqlite\sqlite3.c"
+    & $toolchain.ClExe /nologo /c /O2 /MD /utf-8 /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DSQLITE_OS_WINRT=1 /DSQLITE_OMIT_LOAD_EXTENSION /DSQLITE_ENABLE_FTS5 /DSQLITE_TEMP_STORE=3 "/Fo$sqlite\sqlite3.obj" "$sqlite\sqlite3.c"
     & $toolchain.LibExe /nologo /machine:ARM "/out:$target\lib\sqlite3.lib" "$sqlite\sqlite3.obj"
 
     $optionsFile = Join-Path $root 'WebKit\Source\cmake\OptionsWinUWP.cmake'
@@ -42,14 +42,16 @@ if ($Mode -eq 'Engine') {
     if ($optionsText.Contains('E:/Apotheosis/angle')) {
         $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
     }
-    $jitPatch = Join-Path $PSScriptRoot 'apotheosis-webkit-jit.patch'
-    $jitPatchApplied = & {
-        $PSNativeCommandUseErrorActionPreference = $false
-        git -C WebKit apply --reverse --check $jitPatch 2>$null
-        $LASTEXITCODE -eq 0
-    }
-    if (-not $jitPatchApplied) {
-        git -C WebKit apply $jitPatch
+    foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch') {
+        $patch = Join-Path $PSScriptRoot $patchName
+        $patchApplied = & {
+            $PSNativeCommandUseErrorActionPreference = $false
+            git -C WebKit apply --reverse --check $patch 2>$null
+            $LASTEXITCODE -eq 0
+        }
+        if (-not $patchApplied) {
+            git -C WebKit apply $patch
+        }
     }
 
     $jscCMake = Join-Path $root 'WebKit\Source\JavaScriptCore\CMakeLists.txt'
@@ -68,6 +70,7 @@ add_dependencies(LLIntOffsetsExtractor bmalloc_CopyHeaders)
     $arguments = @(
         '-S', "$root\WebKit", '-B', $build, '-G', 'Ninja',
         '-DPORT=WinUWP', '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+        '-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON',
         "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_LINKER=$($toolchain.LldLink)",
         "-DCMAKE_TOOLCHAIN_FILE=$root\port\Toolchain-ARM32-UWP-clang.cmake",
         '-DCMAKE_PREFIX_PATH=C:/icu-arm-uwp;C:/vcpkg/installed/arm-uwp',

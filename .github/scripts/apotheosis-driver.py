@@ -57,6 +57,8 @@ def main():
     for source in SOURCES:
         obj = build / f"{source}.gpu.obj"
         command = [*flags, f"/Fo{obj}", "-c", "--", str(source_dir / f"{source}.cpp")]
+        if source == "PortSQLiteAppContainer":
+            command.insert(0, "-DAPOTHEOSIS_SQLITE_WINRT=1")
         response = build / "apotheosis-driver.rsp"
         response.write_text(subprocess.list2cmdline(command), encoding="utf-8")
         print(f"Compiling {source}.cpp", flush=True)
