@@ -58,9 +58,9 @@ if ($Mode -eq 'Engine') {
         "-DGPERF_EXECUTABLE=$hostTools\gperf.exe",
         '-DENABLE_STATIC_JSC=ON', '-DENABLE_C_LOOP=OFF', '-DENABLE_JIT=ON', '-DAPOTHEOSIS_JIT=ON',
         '-DENABLE_DFG_JIT=OFF', '-DENABLE_FTL_JIT=OFF', '-DENABLE_SAMPLING_PROFILER=OFF',
-        '-DUSE_SYSTEM_MALLOC=ON', '-DAPOTHEOSIS_GPU=ON'
+        '-DUSE_SYSTEM_MALLOC=ON', '-DAPOTHEOSIS_GPU=ON', '-DENABLE_VIDEO=ON'
     )
-    cmake @arguments 2>&1 | Tee-Object "$root\configure-winuwwp.log"
+    cmake @arguments 2>&1 | Tee-Object "$root\configure-winuwp.log"
     cmake --build $build --target WebCore --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
     return
 }
