@@ -42,6 +42,14 @@ if ($Mode -eq 'Engine') {
     if ($optionsText.Contains('E:/Apotheosis/angle')) {
         $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
     }
+    $jscCMake = Join-Path $root 'WebKit\Source\JavaScriptCore\CMakeLists.txt'
+    if (-not (Select-String -Path $jscCMake -SimpleMatch 'Apotheosis: stage allocator headers for LLInt' -Quiet)) {
+        @'
+# Apotheosis: stage allocator headers for LLInt even with the system allocator.
+add_dependencies(LLIntSettingsExtractor bmalloc_CopyHeaders)
+add_dependencies(LLIntOffsetsExtractor bmalloc_CopyHeaders)
+'@ | Add-Content $jscCMake
+    }
     $bison = Get-Command win_bison,bison -ErrorAction SilentlyContinue | Select-Object -First 1
     $python = (Get-Command python).Source
     $ninja = (Get-Command ninja).Source
