@@ -723,15 +723,15 @@ private:
 // ============================================================================
 static void DispatchClipboardWrite(CoreDispatcher^ disp)
 {
-    const int length = WebCoreTakeClipboardWrite(nullptr, 0);
-    if (length < 0)
-        return;
-    std::vector<char> utf8(static_cast<size_t>(length) + 1);
-    if (WebCoreTakeClipboardWrite(utf8.data(), length + 1) != length)
-        return;
-    std::wstring text = Utf8ToWide(std::string(utf8.data(), static_cast<size_t>(length)));
     try {
-        disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([text]() {
+        const int length = WebCoreTakeClipboardWrite(nullptr, 0);
+        if (length < 0)
+            return;
+        std::vector<char> utf8(static_cast<size_t>(length) + 1);
+        if (WebCoreTakeClipboardWrite(utf8.data(), length + 1) != length)
+            return;
+        std::wstring text = Utf8ToWide(std::string(utf8.data(), static_cast<size_t>(length)));
+        disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([text = std::move(text)]() {
             try {
                 using namespace Windows::ApplicationModel::DataTransfer;
                 auto data = ref new DataPackage();
@@ -3282,9 +3282,7 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                                     + " dragWidget=" + std::to_string(*ctxDragWidget)).c_str());
                         s->m_ctxPending = false;
                         if (*ctxDragWidget == 0) {
-                            // Same early-exit shape as the link case above: the page was never
-                            // touched, so there is no frame, navigation or link table to sync, and
-                            // the title the "Working…" write replaced has to come back.
+                            // Apply the selected-word frame without changing the page's URL or title.
                             s->SetLoading(false);
                             s->TitleText->Text = ref new String(s->m_currentTitle.empty() ? L"EdgeHTML Reborn" : s->m_currentTitle.c_str());
                             if (rcCopy == 0) s->PresentSoftwareFrame(rgba, fw, fh);
@@ -3310,7 +3308,7 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                                 s->CloseKeyboard();
                         }
                     } else if (!linkHit->empty()) {
-                        s->SetLoading(false);   // 先清 m_loading 否则 NavigateTo 早退
+                        s->SetLoading(false);
                         s->NavigateTo(ref new String(linkHit->c_str()), true);   // 退回经典导航
                     } else {
                         // 会话丢失(-12 无会话 / -14 帧丢失):清状态、隐藏翻页按钮,避免后续点击空转
@@ -5172,7 +5170,11 @@ void MainPage::OpenKeyboard(int inputKind)
 }
 void MainPage::CloseKeyboard()
 {
-    m_imeOpen = false;
+    if (m_imeOpen) {
+        m_imeOpen = false;
+        m_lastImeText.clear();
+        ImeBox->Text = ref new String(L"");
+    }
     // 地址栏键盘并不经过 ImeBox，不能因 m_imeOpen=false 而漏掉 TryHide；否则菜单关闭后会重新露出。
     try { Windows::UI::ViewManagement::InputPane::GetForCurrentView()->TryHide(); } catch (...) {}
 }
