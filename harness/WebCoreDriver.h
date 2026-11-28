@@ -491,6 +491,8 @@ int WebCoreTypeText(const char* utf8, uint8_t* outRGBA);   // insert text into f
 // Replace the old IME suffix with the new suffix in one edit/render pass.
 int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA);
 int WebCoreKeyAction(int action, uint8_t* outRGBA);   // 0=Backspace, 1=Enter
+int WebCoreKeyActionInterruptible(int action, uint8_t* outRGBA,
+                                  WebCoreLoadCancellationCheck shouldCancel, void* context);
 void WebCoreSetUserAgentMobile(int mobile);           // 1=mobile iPhone UA (default), 0=desktop Edge UA
 void WebCoreSetUserAgentString(const char* ua);       // custom UA override (non-empty wins over mobile/desktop; empty clears)
 void WebCoreSetSpeculativePrefetch(int enabled);      // <script type="speculationrules"> prefetch, default off; sticky (live page + new sessions)

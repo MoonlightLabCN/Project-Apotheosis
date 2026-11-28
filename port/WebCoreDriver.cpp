@@ -7792,7 +7792,15 @@ int WebCoreEditDebug(char* out, int cap)
 // 特殊键:0=退格(DeleteBackward),1=回车(派发真键盘事件:单行 input 触发表单提交、textarea 换行,可能导航)。
 int WebCoreKeyAction(int action, uint8_t* outRGBA)
 {
+    return WebCoreKeyActionInterruptible(action, outRGBA, nullptr, nullptr);
+}
+
+int WebCoreKeyActionInterruptible(int action, uint8_t* outRGBA,
+                                  WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
+{
     using namespace WebCore;
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
     if (!outRGBA)
         return kErrBadArgs;
     if (!g_session || !g_session->mainFrame)
@@ -7853,7 +7861,12 @@ int WebCoreKeyAction(int action, uint8_t* outRGBA)
     } else {
         return kErrBadArgs;
     }
-    pumpLoop(*lf, &g_session->load.mainDone, true, 160, 30.0, g_session->page.get(), nullptr, nullptr, g_session->client);
+    pumpLoop(*lf, &g_session->load.mainDone, true, 160, 30.0, g_session->page.get(),
+        shouldCancel, cancellationContext, g_session->client);
+    if (shouldCancel && shouldCancel(cancellationContext)) {
+        teardownSession();
+        return kErrLoadCancelled;
+    }
     if (g_session->client && g_session->client->responseHandedOff())
         return WEBCORE_LOAD_HANDLED;
     return finishInteractionPaint(outRGBA);

@@ -5293,7 +5293,15 @@ void MainPage::OnImeKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRout
 }
 void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::string& oldSuffix)
 {
-    if (!m_sessionActive) return;
+    if (!m_sessionActive || m_loading) return;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    if (kind == 1) {
+        cancelled = std::make_shared<std::atomic<bool>>(false);
+        m_navigationCancelled = cancelled;
+        m_interacting = true;
+        SetLoading(true);
+        if (m_loadWatchdog) m_loadWatchdog->Start();
+    }
     CoreDispatcher^ disp = this->Dispatcher;
     Platform::Agile<MainPage^> self(this);
     std::string utf8 = (kind == 0 && text) ? ToUtf8(text) : std::string();
@@ -5301,14 +5309,17 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
     // 回调检查令牌:期间发生导航/切标签/看门狗复位后,迟到的按键帧被丢弃,不再盖掉新页面(此前无防护)。
     unsigned long long mySeq = (kind == 1) ? ++m_opSeq : m_opSeq;
     bool present = m_gpuPresent;
-    WebEngine::instance().post([disp, self, kind, utf8, oldSuffix, mySeq, present]() {
+    WebEngine::instance().post([disp, self, kind, utf8, oldSuffix, mySeq, present, cancelled]() {
+        if (cancelled && IsNavigationCancelled(cancelled.get())) return;
         auto rgba = AcquireEngineBuffer(present);
         int rc = -999;
         try {
             if (kind == 0) rc = WebCoreReplaceImeSuffix(oldSuffix.c_str(), utf8.c_str(), rgba->data());
-            else if (kind == 1) rc = WebCoreKeyAction(1, rgba->data());
+            else if (kind == 1) rc = WebCoreKeyActionInterruptible(1, rgba->data(),
+                IsNavigationCancelled, cancelled.get());
             else rc = WebCoreKeyAction(0, rgba->data());
         } catch (...) { rc = -1000; }
+        if (cancelled && IsNavigationCancelled(cancelled.get())) return;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         // 诊断(imedebug.txt 存在才记):rc=-6/kErrNoDocument → 打字时 canEdit 为 false=丢了可编辑焦点。
         if (ImeDebugEnabled()) {
@@ -5327,9 +5338,15 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
         auto navW = std::make_shared<std::wstring>(navUrl); auto titleW = std::make_shared<std::wstring>(title);
         int rcCopy = rc; int kindCopy = kind;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, kindCopy, navW, titleW, links, mySeq]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, kindCopy, navW, titleW, links, mySeq, cancelled]() {
                 MainPage^ s = self.Get(); if (!s) return;
-                if (s->m_opSeq != mySeq) return;   // 被导航/点击/看门狗取代,丢弃迟到按键帧
+                if (s->m_opSeq != mySeq || (cancelled && IsNavigationCancelled(cancelled.get()))) return;
+                if (cancelled) {
+                    s->m_navigationCancelled.reset();
+                    s->m_interacting = false;
+                    if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
+                    s->SetLoading(false);
+                }
                 if (rcCopy != 0) return;
                 if (kindCopy == 1 && !navW->empty() && std::wstring(navW->c_str()) != s->m_currentUrl) {
                     s->ApplyEngineFrame(rgba, fw, fh, ref new String(titleW->c_str()), ref new String(navW->c_str()), links);   // 回车导航:同步地址栏/历史
@@ -5989,6 +6006,7 @@ void MainPage::ShowPdf(Platform::String^ url)
     StopLiveMode();
     m_sessionActive = false;
     UpdateScrollFab();
+    WebEngine::instance().post([]() { try { WebCoreCloseSession(); } catch (...) {} });
     const std::wstring finalUrl(url->Data());
     if (m_interacting || !m_loading) {
         if (m_currentUrl != finalUrl) {
