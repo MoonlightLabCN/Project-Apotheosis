@@ -274,6 +274,9 @@ namespace Harness {
         //   DataPackage is UI-thread-only and the engine may never wait on this thread.
         //   ShowContextMenu(isLink) picks which rows the card shows; these four are its rows.
         void ShowContextMenu(bool isLink);
+        void ExtendPageSelection(int x, int y);
+        Windows::UI::Xaml::Controls::Button^ m_extendSelectionButton;
+        bool m_selectingEndpoint { false };
         void OnCtxCopyLink(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void OnCtxCopy(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void OnCtxSelectAll(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);

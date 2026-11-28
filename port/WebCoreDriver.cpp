@@ -187,6 +187,8 @@ unsigned wkWinUWPTexmapVisibleHoles();
 #include <WebCore/LocalFrame.h>          // WebCore::LocalFrame
 #include <WebCore/LocalFrameInlines.h>   // inline LocalFrame::document()/protectedDocument()
 #include <WebCore/HitTestResult.h>
+#include <WebCore/FrameSelection.h>
+#include <WebCore/RenderObject.h>
 #include <wtf/text/TextBreakIterator.h>
 #include <WebCore/LocalFrameView.h>      // WebCore::LocalFrameView
 #include <WebCore/DocumentView.h>        // inline LocalFrame::view()/protectedView()
@@ -6699,6 +6701,46 @@ int WebCoreSelectWordAt(int x, int y, uint8_t* outRGBA)
     const auto hit = frame->eventHandler().hitTestResultAtPoint(LayoutPoint(point),
         { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active });
     frame->eventHandler().selectClosestContextualWordOrLinkFromHitTestResult(hit, DontAppendTrailingWhitespace);
+    return finishInteractionPaint(outRGBA);
+}
+
+int WebCoreExtendSelectionAt(int x, int y, uint8_t* outRGBA)
+{
+    using namespace WebCore;
+    if (!outRGBA)
+        return kErrBadArgs;
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    RefPtr<LocalFrame> frame = g_session->mainFrame;
+    RefPtr<LocalFrameView> view = frame->view();
+    if (!view)
+        return kErrNoView;
+
+    g_inPump = true;
+    PumpGuard guard;
+    const VisibleSelection previous = frame->selection().selection();
+    if (!previous.isRange())
+        return kErrEditingRefused;
+    const auto point = view->windowToContents(IntPoint(x, y));
+    const auto hit = frame->eventHandler().hitTestResultAtPoint(LayoutPoint(point),
+        { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active });
+    RefPtr<Node> node = hit.targetNode();
+    auto* renderer = node ? node->renderer() : nullptr;
+    if (!renderer || !node->canStartSelection() || renderer->style().usedUserSelect() == UserSelect::None)
+        return kErrEditingRefused;
+    const auto end = renderer->visiblePositionForPoint(hit.localPoint(), HitTestSource::User);
+    if (end.isNull())
+        return kErrEditingRefused;
+    const auto order = treeOrder<ComposedTree>(end.deepEquivalent(), previous.visibleStart().deepEquivalent());
+    if (order == std::partial_ordering::unordered)
+        return kErrEditingRefused;
+    VisibleSelection next(order < 0 ? previous.visibleEnd() : previous.visibleStart(), end);
+    if (!next.isRange())
+        return kErrEditingRefused;
+    frame->selection().setSelection(next, { FrameSelection::SetSelectionOption::CloseTyping,
+        FrameSelection::SetSelectionOption::IsUserTriggered });
     return finishInteractionPaint(outRGBA);
 }
 

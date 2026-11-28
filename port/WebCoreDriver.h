@@ -318,6 +318,8 @@ int WebCoreLongPressAt(int x, int y, int holdMs, int flags, uint8_t* outRGBA);
 // success, negative on the usual driver error codes (no session, busy, ...).
 // Select the word at the given viewport pixel coordinates, without a click.
 int WebCoreSelectWordAt(int x, int y, uint8_t* outRGBA);
+// Extend the selection to the tapped position, keeping the originally selected word.
+int WebCoreExtendSelectionAt(int x, int y, uint8_t* outRGBA);
 int WebCoreCopySelection(void);
 int WebCoreCutSelection(void);
 int WebCorePaste(void);

@@ -2455,6 +2455,7 @@ void MainPage::SignalNavigationCancellation()
 void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup)
 {
     HoldDisplayAwake();
+    m_selectingEndpoint = false;
     ClosePdf();
     std::wstring wurl = url ? std::wstring(url->Data()) : L"about:home";
     const bool isHome = wurl.empty() || wurl == L"about:home";
@@ -2900,6 +2901,13 @@ void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedR
     auto pt = e->GetPosition(ContentArea);
     int px = -1, py = -1; MapTapToEngine(pt.X, pt.Y, px, py);
     const bool inBounds = (px >= 0 && py >= 0 && px < kW && py < kH);
+    if (m_selectingEndpoint && m_sessionActive && !m_loading && !m_interacting && inBounds) {
+        m_ctxDipX = e->GetPosition(RootGrid).X;
+        m_ctxDipY = e->GetPosition(RootGrid).Y;
+        e->Handled = true;
+        ExtendPageSelection(px, py);
+        return;
+    }
     // Apotheosis (map-site pin, 2026-09-06): the tail of a long press is not a tap. XAML normally
     // raises RightTapped rather than Tapped once a hold has been recognised, but the engine has been
     // given the whole press/hold/release either way - a click on top of it would toggle the map view
@@ -3066,6 +3074,8 @@ void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedR
 void MainPage::OnPageHolding(Platform::Object^, Windows::UI::Xaml::Input::HoldingRoutedEventArgs^ e)
 {
     if (m_pdfViewer) return;
+    if (e->HoldingState == Windows::UI::Input::HoldingState::Started)
+        m_selectingEndpoint = false;
     // Apotheosis (diagnostics 2026-09-07): one stage.txt line per Holding event, written
     //   UNCONDITIONALLY here, before any gate, with every gate's answer on it. Until now the only
     //   trace of a hold was the driver's "long-press" line, and that is emitted at the END of
@@ -5556,6 +5566,12 @@ void MainPage::OnHardwareBack(Platform::Object^, Windows::UI::Core::BackRequeste
     if (TabSwitcher && TabSwitcher->Visibility == V::Visible) { HideTabSwitcher(); e->Handled = true; return; }
     if (Drawer && Drawer->Visibility == V::Visible) { HideDrawer(); e->Handled = true; return; }
     if (SettingsPage && SettingsPage->Visibility == V::Visible) { HideSettings(); e->Handled = true; return; }
+    if (m_selectingEndpoint) {
+        m_selectingEndpoint = false;
+        TitleText->Text = ref new String(m_currentTitle.c_str());
+        e->Handled = true;
+        return;
+    }
     if (m_navIndex > 0) { OnBack(nullptr, nullptr); e->Handled = true; return; }
 }
 void MainPage::OnMenu(Platform::Object^, RoutedEventArgs^) { ShowActionMenu(); }
@@ -5680,6 +5696,8 @@ static Border^ MakeRow(Platform::String^ title, Platform::String^ sub, Color tit
     return b;
 }
 
+static std::wstring DownloadFilename(std::wstring name);
+
 void MainPage::RebuildDrawerList()
 {
     DrawerList->Children->Clear();
@@ -5707,7 +5725,37 @@ void MainPage::RebuildDrawerList()
         auto row = MakeRow(titleS, subS, ColorHelper::FromArgb(255, 0xF4, 0xF7, 0xF8));
 
         if (isDownloads) {
-            DrawerList->Children->Append(row);
+            const auto directory = LocalStateDir();
+            const auto path = directory + L"\\Downloads\\" + e.title;
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            if (directory.empty() || e.title != DownloadFilename(e.title)
+                || attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                DrawerList->Children->Append(row);
+                continue;
+            }
+            auto open = ref new Button();
+            open->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
+            open->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
+            open->Padding = Thickness(0);
+            open->Background = ref new SolidColorBrush(Colors::Transparent);
+            open->Content = row;
+            open->Click += ref new RoutedEventHandler([self, path](Platform::Object^, RoutedEventArgs^) {
+                using namespace concurrency;
+                using namespace Windows::Storage;
+                try {
+                    auto context = task_continuation_context::use_current();
+                    create_task(StorageFile::GetFileFromPathAsync(ref new String(path.c_str())))
+                        .then([](StorageFile^ file) { return Windows::System::Launcher::LaunchFileAsync(file); }, context)
+                        .then([self](task<bool> result) {
+                            bool opened = false;
+                            try { opened = result.get(); } catch (...) {}
+                            MainPage^ page = self.Get();
+                            if (page && !opened)
+                                page->TitleText->Text = L8(L"无法打开下载文件", L"Could not open downloaded file");
+                        }, context);
+                } catch (...) {}
+            });
+            DrawerList->Children->Append(open);
             continue;
         }
         // 点击行 → 导航
@@ -5889,7 +5937,7 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
                     if (page->m_downloads.size() > 100) page->m_downloads.resize(100);
                     page->SaveDownloads();
                     page->TitleText->Text = ref new String((filename + L"  " + status).c_str());
-                    if (page->Drawer->Visibility == Visibility::Visible && page->m_tab == DrawerTab::Downloads)
+                    if (page->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && page->m_tab == DrawerTab::Downloads)
                         page->RebuildDrawerList();
                 }));
         } catch (...) {
@@ -5944,7 +5992,7 @@ void MainPage::ShowPdf(Platform::String^ url)
     m_pdfNext->IsEnabled = false;
     m_pdfStatus = ref new TextBlock();
     m_pdfStatus->Foreground = ref new SolidColorBrush(Colors::Black);
-    m_pdfStatus->VerticalAlignment = VerticalAlignment::Center;
+    m_pdfStatus->VerticalAlignment = Windows::UI::Xaml::VerticalAlignment::Center;
     m_pdfStatus->Text = L8(L"正在打开 PDF…", L"Opening PDF…");
     toolbar->Children->Append(m_pdfPrevious);
     toolbar->Children->Append(m_pdfNext);
@@ -6726,6 +6774,31 @@ void MainPage::ShowContextMenu(bool isLink)
     // Row visibility first: the card measures itself (ShowLinkMenu does the Measure), so a row
     // that is Collapsed when the card is sized does not make a phantom gap.
     const bool hasLink = isLink && !m_ctxUrl.empty();
+    if (!m_extendSelectionButton && CtxSelectAllBtn) {
+        auto rows = dynamic_cast<StackPanel^>(CtxSelectAllBtn->Parent);
+        if (rows) {
+            auto extend = ref new Button();
+            extend->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
+            extend->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Left;
+            extend->Background = ref new SolidColorBrush(Colors::Transparent);
+            extend->Foreground = ref new SolidColorBrush(Colors::White);
+            extend->Padding = Thickness(14, 13, 14, 13);
+            extend->BorderThickness = Thickness(0);
+            extend->Click += ref new RoutedEventHandler([this](Platform::Object^, RoutedEventArgs^) {
+                HideLinkMenu("extend-selection");
+                m_selectingEndpoint = true;
+                TitleText->Text = L8(L"点按要选到的位置", L"Tap the end of the selection");
+            });
+            unsigned index = 0;
+            if (rows->Children->IndexOf(CtxSelectAllBtn, &index))
+                rows->Children->InsertAt(index, extend);
+            m_extendSelectionButton = extend;
+        }
+    }
+    if (m_extendSelectionButton) {
+        m_extendSelectionButton->Visibility = hasLink ? Windows::UI::Xaml::Visibility::Collapsed : Windows::UI::Xaml::Visibility::Visible;
+        m_extendSelectionButton->Content = L8(L"扩展选区", L"Extend selection");
+    }
     if (LinkMenuOpenBtn)  LinkMenuOpenBtn->Visibility  = hasLink ? Windows::UI::Xaml::Visibility::Visible : Windows::UI::Xaml::Visibility::Collapsed;
     if (CtxCopyLinkBtn)   CtxCopyLinkBtn->Visibility   = hasLink ? Windows::UI::Xaml::Visibility::Visible : Windows::UI::Xaml::Visibility::Collapsed;
     if (CtxCopyBtn)       CtxCopyBtn->Visibility       = Windows::UI::Xaml::Visibility::Visible;
@@ -7005,6 +7078,36 @@ void MainPage::OnCtxCopy(Platform::Object^, RoutedEventArgs^)
         try {
             WebCoreCopySelection();
             DispatchClipboardWrite(disp);
+        } catch (...) {}
+    });
+}
+
+void MainPage::ExtendPageSelection(int x, int y)
+{
+    m_selectingEndpoint = false;
+    CoreDispatcher^ dispatcher = this->Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+    const auto operation = m_opSeq;
+    const bool present = m_gpuPresent;
+    WebEngine::instance().post([dispatcher, self, x, y, operation, present]() {
+        auto rgba = AcquireEngineBuffer(present);
+        const int rc = WebCoreExtendSelectionAt(x, y, rgba->data());
+        int width = 0, height = 0;
+        EngineFrameSize(width, height);
+        try {
+            dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                [self, operation, rc, rgba, width, height]() {
+                    MainPage^ page = self.Get();
+                    if (!page || page->m_opSeq != operation) return;
+                    if (rc != 0) {
+                        page->TitleText->Text = L8(L"请点按可选的正文", L"Tap selectable text");
+                        page->m_selectingEndpoint = true;
+                        return;
+                    }
+                    page->PresentSoftwareFrame(rgba, width, height);
+                    page->TitleText->Text = ref new String(page->m_currentTitle.c_str());
+                    page->ShowContextMenu(false);
+                }));
         } catch (...) {}
     });
 }
