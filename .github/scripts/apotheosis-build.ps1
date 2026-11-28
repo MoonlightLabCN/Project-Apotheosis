@@ -42,6 +42,16 @@ if ($Mode -eq 'Engine') {
     if ($optionsText.Contains('E:/Apotheosis/angle')) {
         $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
     }
+    $jitPatch = Join-Path $PSScriptRoot 'apotheosis-webkit-jit.patch'
+    $jitPatchApplied = & {
+        $PSNativeCommandUseErrorActionPreference = $false
+        git -C WebKit apply --reverse --check $jitPatch 2>$null
+        $LASTEXITCODE -eq 0
+    }
+    if (-not $jitPatchApplied) {
+        git -C WebKit apply $jitPatch
+    }
+
     $jscCMake = Join-Path $root 'WebKit\Source\JavaScriptCore\CMakeLists.txt'
     if (-not (Select-String -Path $jscCMake -SimpleMatch 'Apotheosis: stage allocator headers for LLInt' -Quiet)) {
         @'
