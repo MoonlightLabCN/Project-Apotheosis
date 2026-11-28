@@ -605,7 +605,7 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
     h += "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><style>";
     h += "*{box-sizing:border-box}body{margin:0;background:#f5f6f8;font-family:sans-serif;color:#202124}";
     h += ".hero{background:linear-gradient(135deg,#00aa77,#0088cc);color:#fff;padding:46px 26px 38px}";
-    h += ".hero h1{margin:0;font-size:46px;letter-spacing:-1px}.hero p{margin:10px 0 0;font-size:20px;opacity:.92}";
+    h += ".hero h1{margin:0;font-size:46px;letter-spacing:-1px;overflow-wrap:anywhere}.hero p{margin:10px 0 0;font-size:20px;opacity:.92}";
     h += ".wrap{padding:24px}.sec{font-size:17px;color:#5f6368;margin:0 0 14px}";
     // Apotheosis (start page columns, 0.1.9.52): exactly two columns in portrait and four in
     //   landscape. The auto-fill rule this replaces assumed a 360 px CSS viewport; the engine
@@ -616,10 +616,10 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
     //   builder knows from the viewport it is building for - so the grid is right even where the
     //   orientation feature is not evaluated. Tiles stay 1fr wide, i.e. the page still fills the
     //   width at either count.
-    h += ".grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}";
-    h += ".grid.cols4{grid-template-columns:repeat(4,1fr)}";
-    h += "@media (orientation:landscape){.grid{grid-template-columns:repeat(4,1fr)}}";
-    h += "a.tile{display:block;text-decoration:none;background:#fff;border-radius:16px;padding:18px 18px 20px;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#202124}";
+    h += ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}";
+    h += ".grid.cols4{grid-template-columns:repeat(4,minmax(0,1fr))}";
+    h += "@media (orientation:landscape){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}}";
+    h += "a.tile{display:block;min-width:0;text-decoration:none;background:#fff;border-radius:16px;padding:18px 18px 20px;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#202124}";
     h += ".tile .t{font-size:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
     h += ".tile .u{font-size:15px;color:#80868b;margin-top:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
     h += "</style></head><body>";
@@ -721,8 +721,30 @@ private:
 // 用 RunAsync 交给 UI 线程去弹真 picker。答案再经 WebEngine::post 回引擎线程。
 // 全程没有任何 .get()/WaitHandle/忙等。
 // ============================================================================
+static void DispatchClipboardWrite(CoreDispatcher^ disp)
+{
+    const int length = WebCoreTakeClipboardWrite(nullptr, 0);
+    if (length < 0)
+        return;
+    std::vector<char> utf8(static_cast<size_t>(length) + 1);
+    if (WebCoreTakeClipboardWrite(utf8.data(), length + 1) != length)
+        return;
+    std::wstring text = Utf8ToWide(std::string(utf8.data(), static_cast<size_t>(length)));
+    try {
+        disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([text]() {
+            try {
+                using namespace Windows::ApplicationModel::DataTransfer;
+                auto data = ref new DataPackage();
+                data->SetText(ref new String(text.c_str(), static_cast<unsigned>(text.size())));
+                Clipboard::SetContent(data);
+            } catch (...) {}
+        }));
+    } catch (...) {}
+}
+
 void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> self)
 {
+    DispatchClipboardWrite(disp);
     for (;;) {
         unsigned long long id = 0;
         char payload[2048] = "";
@@ -2417,13 +2439,31 @@ void MainPage::OnDisplayAwakeTick(Platform::Object^ sender, Platform::Object^ e)
     m_displayRequestActive = false;
 }
 
-void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
+void MainPage::SignalNavigationCancellation()
+{
+    if (m_navigationCancelled) {
+        m_navigationCancelled->store(true, std::memory_order_relaxed);
+        m_navigationCancelled.reset();
+    }
+}
+
+void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup)
 {
     HoldDisplayAwake();
-    if (m_loading) return;
-
     std::wstring wurl = url ? std::wstring(url->Data()) : L"about:home";
     const bool isHome = wurl.empty() || wurl == L"about:home";
+    SignalNavigationCancellation();
+    m_interacting = false;
+    if (m_loadWatchdog) m_loadWatchdog->Stop();
+    if (!m_pendingFirstNav.empty()) {
+        if (!isHome) {
+            m_pendingFirstNav = wurl;
+            m_pendingFirstNavPush = pushHistory;
+            HideSuggestions();
+            return;
+        }
+        CancelPendingFirstNav();
+    }
 
     // Apotheosis (M4): GPU 优先 —— 本次会话的第一次网络导航,先起 GPU 再加载,首个会话就带合成
     //   (引擎侧 setAcceleratedCompositingEnabled/setForceCompositingMode 只在 buildSession 里按
@@ -2432,11 +2472,11 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
     //   这里拦截而不是只在启动时拦截:主页是 about:home 时,第一次网络导航来自用户输入/点击。
     //   about:home 保持软件路径(无会话/无合成)。GpuInit 失败 → g_gpuActive 仍 false → 同一次导航
     //   照旧走 Cairo(零回归)。EnableGpu 的回调(成功或失败)负责把这次导航发出去。
-    if (!isHome && m_gpuDefault && !m_gpuOn && !m_gpuAutoTried && !m_gpuStartupBegun) {
+    if (allowGpuStartup && !isHome && m_gpuDefault && !m_gpuOn && !m_gpuAutoTried && !m_gpuStartupBegun) {
         m_pendingFirstNav = wurl;
         m_pendingFirstNavPush = pushHistory;
         HideSuggestions();
-        SetLoading(true);      // GpuInit 期间(几百 ms)显示进度条,并挡住重复点/回车(m_loading 早退)
+        SetLoading(true);      // GPU 初始化期间仍可替换待发网址或停止加载
         // Apotheosis (2026-09-03 崩溃修复): 这条路径是新装后"首次输入网址回车"的实际触发点——此时
         //   about:home 从未进过上面构造期的 GPU-first 分支,GpuPanel 还是 Collapsed/从未 arrange 过。
         //   原代码在这里直接把面板设 Visible 就同步 StartupGpuThenNav() 起 GPU,面板此刻尺寸仍是
@@ -2504,7 +2544,10 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
     //   new size IS the relayout. Empty for a successful network load, i.e. a live session.
     auto staticHtml = std::make_shared<std::string>(homeHtml);
 
-    WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq]() {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_navigationCancelled = cancelled;
+    WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq, cancelled]() {
+        if (cancelled->load(std::memory_order_relaxed)) return;
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         // Apotheosis (crash fix, 0.1.9.49): read the viewport ONCE, here, and use that one pair for
         //   every engine call below and for the present. kW/kH move on the UI thread, so reading
@@ -2526,7 +2569,11 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
             } else {
                 WriteStage(("before-load " + surl).c_str());
                 WriteMemLog("before-load url=" + surl + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
-                int netRc = WebCoreSessionLoad(surl.c_str(), ew, eh, rgba->data());   // 常驻会话加载
+                int netRc = WebCoreSessionLoadInterruptible(surl.c_str(), ew, eh, rgba->data(),
+                    [](void* flag) -> int {
+                        return static_cast<std::atomic<bool>*>(flag)->load(std::memory_order_relaxed);
+                    }, cancelled.get());
+                if (cancelled->load(std::memory_order_relaxed)) return;
                 // Apotheosis (M4): peak right after the load, still before title/diag/compositing
                 // queries — if the OS kills us in those, mem.txt already carries the number.
                 WriteMemLog("mem-loading url=" + surl + " " + MemSnapshot());
@@ -2564,6 +2611,8 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
             }
         } catch (...) { rc = -1000; loadOk = false; title = W8(L"渲染异常", L"Render error"); }
 
+        if (cancelled->load(std::memory_order_relaxed)) return;
+
         // 取链接命中表(渲染时已提取到驱动 g_links,这里在引擎线程读出)。
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
         try {
@@ -2584,10 +2633,11 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
         bool ok = (rc == 0);   // 渲染是否成功(决定是否贴图)
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, comp, links, staticHtml, mySeq]() {
+                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, comp, links, staticHtml, mySeq, cancelled]() {
                     MainPage^ s = self.Get();
                     if (!s) return;
-                    if (s->m_opSeq != mySeq) return;   // 已被更新操作/看门狗取代,丢弃此迟到回调
+                    if (s->m_opSeq != mySeq || cancelled->load(std::memory_order_relaxed)) return;
+                    s->m_navigationCancelled.reset();
                     s->AdoptFinalUrl(*finalUrlCopy);   // 0.1.9:先认定最终 URL,再让下面各处用它
                     // Apotheosis (landscape, 0.1.9.43): what a viewport change has to re-render for
                     //   this page, if anything. Empty = a live session, which WebCoreResize handles.
@@ -2705,6 +2755,7 @@ void MainPage::OnLoadWatchdog(Platform::Object^, Platform::Object^)
     if (m_loadWatchdog) m_loadWatchdog->Stop();
     HideTabSnapshot();   // Apotheosis: 完成回调丢了也不能让切换快照永久占着画面
     if (m_loading || m_interacting) {   // 完成回调丢失,强制复位以恢复导航/交互
+        SignalNavigationCancellation();
         ++m_opSeq;                      // 作废这次超时操作的迟到回调,使其回 UI 时被丢弃
         m_interacting = false;
         // 会话状态不可知(加载可能半途):退到无会话,隐藏翻页按钮。下次点击若引擎仍有会话会自洽;
@@ -3153,8 +3204,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                     rc = WebCoreLongPressAt(px, py, kLongPressEngineHoldMs,
                                             WEBCORE_LONGPRESS_CONTEXTMENU | WEBCORE_LONGPRESS_DRAG_WIDGET_ONLY,
                                             rgba->data());
+                else if (wantsDrag == 0)
+                    rc = WebCoreSelectWordAt(px, py, rgba->data());
                 else
-                    rc = 0;                  // text (or image): the card, not the engine
+                    rc = wantsDrag;
             } else
                 rc = (clickCount >= 2 ? WebCoreClickAtCount(px, py, clickCount, rgba->data())
                                       : WebCoreClickAt(px, py, rgba->data()));
@@ -3164,8 +3217,8 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         unsigned hashAfter = (rc == 0) ? WebCoreGetFrameHash() : hashBefore;
         bool changed = (hashAfter != hashBefore);   // 引擎点击是否改变了画面(区分模态关闭/按钮 vs 死链接)
-        int editable = 0;
-        try { if (rc == 0) editable = WebCoreFocusedEditable(); } catch (...) {}   // 点中的是不是输入框
+        int inputKind = WebCoreInputNone;
+        try { if (rc == 0 && !longPress) inputKind = WebCoreFocusedInputKind(); } catch (...) {}
 
         std::wstring navUrl, title;
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
@@ -3191,11 +3244,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
         auto navW = std::make_shared<std::wstring>(navUrl);
         int rcCopy = rc;
         bool changedCopy = changed;
-        int editableCopy = editable;
         int ctxRcCopy = ctxRc;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, changedCopy, editableCopy, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, changedCopy, inputKind, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     if (s->m_opSeq != mySeq) {
                         // Apotheosis (review fix, 0.1.9.48): the hold this answer belongs to is over,
@@ -3235,7 +3287,9 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                             // the title the "Working…" write replaced has to come back.
                             s->SetLoading(false);
                             s->TitleText->Text = ref new String(s->m_currentTitle.empty() ? L"EdgeHTML Reborn" : s->m_currentTitle.c_str());
+                            if (rcCopy == 0) s->PresentSoftwareFrame(rgba, fw, fh);
                             if (s->LinkMenu) s->ShowContextMenu(false);
+                            return;
                         }
                     }
                     if (rcCopy == 0) {
@@ -3250,8 +3304,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                             s->ApplyEngineFrame(rgba, fw, fh, title, navUrl, links);
                             s->SetLoading(false);
                             // 未导航(in-page):点中可编辑元素则唤起键盘,否则收起。导航了则收起。
-                            if (navW->empty()) { if (editableCopy) s->OpenKeyboard(); else s->CloseKeyboard(); }
-                            else s->CloseKeyboard();
+                            if (navW->empty() && inputKind != WebCoreInputNone)
+                                s->OpenKeyboard(inputKind);
+                            else
+                                s->CloseKeyboard();
                         }
                     } else if (!linkHit->empty()) {
                         s->SetLoading(false);   // 先清 m_loading 否则 NavigateTo 早退
@@ -5086,8 +5142,27 @@ void MainPage::OnGpuSizeWaitTimer(Platform::Object^, Platform::Object^)
 }
 
 // ---- 输入法/屏幕键盘 ----
-void MainPage::OpenKeyboard()
+void MainPage::OpenKeyboard(int inputKind)
 {
+    using namespace Windows::UI::Xaml::Input;
+    InputScopeNameValue value = InputScopeNameValue::Default;
+    switch (inputKind) {
+    case WebCoreInputSearch: value = InputScopeNameValue::Search; break;
+    case WebCoreInputEmail: value = InputScopeNameValue::EmailSmtpAddress; break;
+    case WebCoreInputNumber: value = InputScopeNameValue::Number; break;
+    case WebCoreInputTelephone: value = InputScopeNameValue::TelephoneNumber; break;
+    case WebCoreInputUrl: value = InputScopeNameValue::Url; break;
+    case WebCoreInputPassword: value = InputScopeNameValue::Password; break;
+    }
+    auto scope = ref new InputScope();
+    auto name = ref new InputScopeName();
+    name->NameValue = value;
+    scope->Names->Append(name);
+    ImeBox->InputScope = scope;
+    const bool predictive = inputKind == WebCoreInputText || inputKind == WebCoreInputSearch;
+    ImeBox->IsTextPredictionEnabled = predictive;
+    ImeBox->IsSpellCheckEnabled = predictive;
+
     m_imeOpen = true;
     m_imeSyncing = true;
     ImeBox->Text = ref new String(L"");
@@ -5427,13 +5502,13 @@ void MainPage::OnUrlKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRout
 void MainPage::OnHome(Platform::Object^, RoutedEventArgs^) { NavigateTo(ref new String(g_homeUrl.c_str()), true); }
 void MainPage::OnBack(Platform::Object^, RoutedEventArgs^)
 {
-    if (m_loading || m_navIndex <= 0) return;
+    if (m_navIndex <= 0) return;
     --m_navIndex;
     NavigateTo(ref new String(m_navStack[m_navIndex].c_str()), false);
 }
 void MainPage::OnForward(Platform::Object^, RoutedEventArgs^)
 {
-    if (m_loading || m_navIndex >= (int)m_navStack.size() - 1) return;
+    if (m_navIndex < 0 || m_navIndex >= (int)m_navStack.size() - 1) return;
     ++m_navIndex;
     NavigateTo(ref new String(m_navStack[m_navIndex].c_str()), false);
 }
@@ -5451,7 +5526,7 @@ void MainPage::OnHardwareBack(Platform::Object^, Windows::UI::Core::BackRequeste
     if (TabSwitcher && TabSwitcher->Visibility == V::Visible) { HideTabSwitcher(); e->Handled = true; return; }
     if (Drawer && Drawer->Visibility == V::Visible) { HideDrawer(); e->Handled = true; return; }
     if (SettingsPage && SettingsPage->Visibility == V::Visible) { HideSettings(); e->Handled = true; return; }
-    if (m_navIndex > 0 && !m_loading) { OnBack(nullptr, nullptr); e->Handled = true; return; }
+    if (m_navIndex > 0) { OnBack(nullptr, nullptr); e->Handled = true; return; }
 }
 void MainPage::OnMenu(Platform::Object^, RoutedEventArgs^) { ShowActionMenu(); }
 
@@ -5720,8 +5795,15 @@ void MainPage::Reload()
 // 上下文键:加载中=停止;有未提交输入=Go;否则=刷新当前页。
 void MainPage::OnUrlAction(Platform::Object^, RoutedEventArgs^)
 {
+    std::wstring boxText = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : L"";
+    bool pendingEdit = (m_currentUrl == L"about:home") ? !boxText.empty() : (boxText != m_currentUrl);
+    if (pendingEdit && (!m_loading || m_urlFocused)) {
+        CommitUrlNavigation(UrlBox->Text);
+        return;
+    }
     if (m_loading) {
-        // 停止:作废在途回调(opSeq++),停看门狗,排队关会话取消网络(单引擎线程串行,加载 job 跑完后才执行)。
+        SignalNavigationCancellation();
+        CancelPendingFirstNav();
         ++m_opSeq;
         m_interacting = false;
         if (m_loadWatchdog) m_loadWatchdog->Stop();
@@ -5729,25 +5811,22 @@ void MainPage::OnUrlAction(Platform::Object^, RoutedEventArgs^)
         m_sessionActive = false;
         ScrollFab->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
         SetLoading(false);
+        HideTabSnapshot();
+        m_pageLinks.clear();
         TitleText->Text = L8(L"已停止", L"Stopped");
         return;
     }
-    std::wstring boxText = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : L"";
-    bool pendingEdit = (m_currentUrl == L"about:home") ? !boxText.empty() : (boxText != m_currentUrl);
     HideSuggestions();
-    // Apotheosis (suggestion tap, 2026-09-10): the "→" glyph commits typed text, so it takes the
-    //   same path as Enter (keyboard away, focus off the field) instead of only navigating.
-    if (pendingEdit) CommitUrlNavigation(UrlBox->Text);
-    else Reload();
+    Reload();
 }
 
 void MainPage::UpdateUrlActionGlyph()
 {
     if (!UrlActionBtn || !UrlActionGlyph) return;
-    if (m_loading) { UrlActionGlyph->Text = ref new String(L"\x2715"); return; }   // ✕ 停止
     std::wstring boxText = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : L"";
     bool pendingEdit = (m_currentUrl == L"about:home") ? !boxText.empty() : (boxText != m_currentUrl);
-    UrlActionGlyph->Text = ref new String(pendingEdit ? L"\x2192" : L"\x21BB");     // → Go / ⟳ 刷新
+    UrlActionGlyph->Text = ref new String(pendingEdit && (!m_loading || m_urlFocused)
+        ? L"\x2192" : m_loading ? L"\x2715" : L"\x21BB");
 }
 
 // Segoe MDL2 Assets:Lock=E72E,Warning=E7BA。本地/主页留空。
@@ -6619,12 +6698,13 @@ void MainPage::OnCtxCopyLink(Platform::Object^, RoutedEventArgs^)
 void MainPage::OnCtxCopy(Platform::Object^, RoutedEventArgs^)
 {
     HideLinkMenu("copy");
-    // Engine writes the selection into its clipboard buffer; the second post reads it back out
-    // into UWP's DataPackage. Two posts rather than one so the second can see what the first
-    // produced (the ABI is serialized on the engine thread, so the order is guaranteed).
-    WebEngine::instance().post([]() { try { WebCoreCopySelection(); } catch (...) {} });
-    ClipboardPushToSystem();
-    TitleText->Text = L8(L"已复制", L"Copied");
+    CoreDispatcher^ disp = this->Dispatcher;
+    WebEngine::instance().post([disp]() {
+        try {
+            WebCoreCopySelection();
+            DispatchClipboardWrite(disp);
+        } catch (...) {}
+    });
 }
 
 void MainPage::OnCtxSelectAll(Platform::Object^, RoutedEventArgs^)
@@ -6769,34 +6849,6 @@ void MainPage::OnSelectPopupSelectionChanged(Platform::Object^, Windows::UI::Xam
     AnswerSelectPopup(index);
 }
 
-// Engine buffer -> UWP DataPackage. Runs on the engine thread up to the read; the DataPackage
-// write itself is marshalled to the UI thread (Clipboard::SetContent is UI-thread-only), and
-// because the hop is async the engine is never asked to wait for it.
-void MainPage::ClipboardPushToSystem()
-{
-    WebEngine::instance().post([]() {
-        // The ABI is a fixed-capacity copy (there is no length query by design: the caller on a
-        // phone browser is a long-press "copy", not a megabyte of text). 8 KB of UTF-8 covers a
-        // selected article paragraph; a longer selection returns kErrBadArgs and is truncated
-        // here rather than silently dropped, so the user still gets something useful.
-        std::string text;
-        try {
-            char buf[8192];
-            const int n = WebCoreClipboardGetText(buf, sizeof(buf));
-            if (n > 0)
-                text.assign(buf, static_cast<size_t>(n));
-            else if (n == static_cast<int>(-1))
-                return;   // empty buffer, nothing to push
-        } catch (...) {}
-        if (text.empty())
-            return;
-        auto w = ref new String(std::wstring(text.begin(), text.end()).c_str());
-        auto dp = ref new Windows::ApplicationModel::DataTransfer::DataPackage();
-        dp->SetText(w);
-        Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(dp);
-    });
-}
-
 // UWP DataPackage -> engine buffer. The read is a UI-thread async hop, then one post back onto
 // the engine thread with the text. GetView() is itself async, so this chain is: UI read ->
 // post WebCoreClipboardSetText -> (caller) post WebCorePaste.
@@ -6815,7 +6867,7 @@ void MainPage::ClipboardPullFromSystem()
             return;
         std::wstring w(value->Data());
         WebEngine::instance().post([w]() {
-            try { WebCoreClipboardSetText(std::string(w.begin(), w.end()).c_str()); } catch (...) {}
+            try { WebCoreClipboardSetText(WideToUtf8(w).c_str()); } catch (...) {}
             try { WebCorePaste(); } catch (...) {}
         });
     });
@@ -7799,7 +7851,7 @@ static const size_t kMaxTabSnapshots = 3;   // 3 × 720×1080×4 ≈ 9 MB 上限
 //   UI 线程只 post,不等 —— 线程铁律:UI 绝不同步 wait 引擎。
 void MainPage::CaptureActiveTabSnapshot()
 {
-    if (!m_sessionActive) return;   // 主页/错误页:无会话可读回,而且它们本来就是本地秒开
+    if (!m_sessionActive || m_loading) return;   // 旧会话或半加载画面不能用作当前标签的快照
     const int idx = m_activeTab;
     if (idx < 0 || idx >= (int)m_tabs.size()) return;
     const bool gpu = m_gpuPresent;
@@ -8711,7 +8763,7 @@ void MainPage::EnableGpu()
                     // path, now much easier to hit since the size gate delays GpuInit by up to 2 s.
                     // The page is loading with software compositing; OnNavDone's zoom/GPU handling
                     // covers it from there.
-                    else if (!s->m_gpuStartupBegun && !s->m_currentUrl.empty() && s->m_currentUrl != L"about:home")
+                    else if (!s->m_gpuStartupBegun && !s->m_loading && !s->m_currentUrl.empty() && s->m_currentUrl != L"about:home")
                         s->NavigateTo(ref new String(s->m_currentUrl.c_str()), false);   // 重载使合成+直呈现生效
                 } else {
                     // 同上:只隐不折叠。GpuInit 可能是"窗口表面已建、TextureMapper 才失败"(rc=-22),
@@ -8793,13 +8845,11 @@ void MainPage::StartPendingFirstNav()
     std::wstring u = m_pendingFirstNav;
     bool push = m_pendingFirstNavPush;
     m_pendingFirstNav.clear();
-    SetLoading(false);   // 拦截时置的"等 GpuInit"状态;不清 NavigateTo 会在 m_loading 处早退
-    NavigateTo(ref new String(u.c_str()), push);
+    NavigateTo(ref new String(u.c_str()), push, false);
 }
 
 // 兜底:6 s 到点导航还没出去 → 无论如何发出去(GpuInit 卡住/触发源全没来)。
-// 迟到的 EnableGpu 回调此时看到 m_pendingFirstNav 为空,只会走它原来的"重载当前页"分支,而那条
-// 分支在加载中(m_loading)会自行早退 → 不会变成两次加载。
+// 迟到的 EnableGpu 回调见到 m_pendingFirstNav 为空后,不会再次发出启动导航。
 void MainPage::OnStartupNavTimer(Platform::Object^, Platform::Object^)
 {
     if (m_startupNavTimer) m_startupNavTimer->Stop();

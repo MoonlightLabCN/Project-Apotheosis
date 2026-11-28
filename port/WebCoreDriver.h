@@ -204,6 +204,11 @@ void WebCoreClearCookies();
 // document so buttons/forms/links work via real events and lazy images load on
 // scroll. All calls must be serialized on the single engine thread. 0 on success.
 int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA);
+// The callback runs on the engine thread and may be called during the load pump.
+// A nonzero result cancels the load (-16) and tears down its partial session.
+typedef int (*WebCoreLoadCancellationCheck)(void* context);
+int WebCoreSessionLoadInterruptible(const char* url, int w, int h, uint8_t* outRGBA,
+                                    WebCoreLoadCancellationCheck shouldCancel, void* context);
 void WebCoreCloseSession();
 int WebCoreClickAt(int x, int y, uint8_t* outRGBA);   // (x,y) = bitmap/viewport px
 // Apotheosis (double-tap zoom, 2026-09-09): like WebCoreClickAt, but the dispatched mousedown/
@@ -307,6 +312,8 @@ int WebCoreLongPressAt(int x, int y, int holdMs, int flags, uint8_t* outRGBA);
 // (Editor::performCutOrCopy / Editor::paste / FrameSelection::selectAllOnDocument);
 // the clipboard buffer itself is drained/filled by the Get/Set pair. Returns 0 on
 // success, negative on the usual driver error codes (no session, busy, ...).
+// Select the word at the given viewport pixel coordinates, without a click.
+int WebCoreSelectWordAt(int x, int y, uint8_t* outRGBA);
 int WebCoreCopySelection(void);
 int WebCoreCutSelection(void);
 int WebCorePaste(void);
@@ -318,6 +325,10 @@ int WebCoreSelectAll(void);
 // -1 when the buffer is empty; WebCoreClipboardSetText replaces the buffer.
 int WebCoreClipboardGetText(char* outUtf8, int cap);
 int WebCoreClipboardSetText(const char* utf8);
+// A pending page/editor write, separate from text imported for paste. With outUtf8
+// null, return the byte length without consuming. An exact copy consumes it.
+// Returns -1 for no write and -2 for insufficient capacity (including the terminator).
+int WebCoreTakeClipboardWrite(char* outUtf8, int cap);
 
 // Apotheosis (pinch on map widgets, 2026-09-06): `notches` ctrl+wheel clicks at (x,y), positive =
 // wheel up = zoom in, one notch = 120 px of delta and one wheel tick (what a real mouse wheel
@@ -464,6 +475,11 @@ void WebCoreSetBottomOcclusion(int enginePx);
 int WebCoreRevealFocusedElement(void);
 
 int WebCoreGetUrl(char* buf, int len);
+enum WebCoreInputKind {
+    WebCoreInputNone, WebCoreInputText, WebCoreInputSearch, WebCoreInputEmail,
+    WebCoreInputNumber, WebCoreInputTelephone, WebCoreInputUrl, WebCoreInputPassword
+};
+int WebCoreFocusedInputKind(void);
 int WebCoreFocusedEditable();                         // 1 if an editable element is focused
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA);   // insert text into focused editable
 int WebCoreKeyAction(int action, uint8_t* outRGBA);   // 0=Backspace, 1=Enter

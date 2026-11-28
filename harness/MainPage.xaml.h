@@ -216,9 +216,10 @@ namespace Harness {
         void OnPrimaryAction(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
 
         // ---- 导航 ----
-        void NavigateTo(Platform::String^ url, bool pushHistory);
+        void NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup = true);
         void UpdateNavButtons();
         void SetLoading(bool loading);
+        void SignalNavigationCancellation();
         void AdoptFinalUrl(const std::wstring& finalUrl);   // 0.1.9: 重定向后的真实文档 URL
 
         // 0.1.9 异步 UI 请求(引擎 → shell)。见 port/PortUIBridge.h。
@@ -279,7 +280,6 @@ namespace Harness {
         // Engine <-> UWP clipboard shuttle. Both run on the engine thread (the harness already
         // serialises every C ABI call there); the DataPackage calls inside them run on the UI
         // thread, so neither ever blocks the engine.
-        void ClipboardPushToSystem();
         void ClipboardPullFromSystem();
         // Apotheosis (0.2.5.15): <select> popup (UIRequestSelect). Same async request/response
         // shape as the file chooser: the engine queues, the shell shows, the shell answers with
@@ -488,7 +488,7 @@ namespace Harness {
         // 输入法:点中可编辑元素后唤起屏幕键盘;键入转发给引擎活会话。
         void OnImeTextChanged(Platform::Object^ sender, Windows::UI::Xaml::Controls::TextChangedEventArgs^ e);
         void OnImeKeyDown(Platform::Object^ sender, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e);
-        void OpenKeyboard();
+        void OpenKeyboard(int inputKind);
         void CloseKeyboard();
         // Apotheosis: action menu / settings / tab switcher all cover the address bar — hide the
         //   OS keyboard and actually move focus off UrlBox (TryHide() alone can let it reappear on
@@ -547,6 +547,7 @@ namespace Harness {
         std::vector<std::wstring> m_navStack;
         int m_navIndex { -1 };
         bool m_loading { false };
+        std::shared_ptr<std::atomic<bool>> m_navigationCancelled;
 
         std::vector<Entry> m_bookmarks;   // 收藏
         std::vector<Entry> m_historyList; // 历史记录(最新在前)
