@@ -104,3 +104,33 @@ jobs:
           path: ${{ runner.temp }}/apotheosis-probe/ARM32-UWP-Probe.appx
           if-no-files-found: error
           retention-days: 7
+
+      - name: Compile the Project Apotheosis C++/CX host to ARM32 objects
+        shell: pwsh
+        run: |
+          $tc = & .\port\resolve-arm32-toolchain.ps1 -Quiet
+          $msbuild = Join-Path $tc.VSInstall 'MSBuild\Current\Bin\amd64\MSBuild.exe'
+          $objDir = Join-Path $env:RUNNER_TEMP 'apotheosis-harness-obj'
+          $arguments = @(
+              '.\harness\Harness.vcxproj',
+              '/t:PrepareForBuild;ResolveReferences;ClCompile',
+              '/p:Configuration=Release', '/p:Platform=ARM',
+              "/p:ApotheosisWindowsSdkVersion=$($tc.SdkVersion)",
+              "/p:VCToolsVersion=$($tc.MSVCVersion)",
+              "/p:IntDir=$objDir\", '/v:normal'
+          )
+          & $msbuild @arguments
+          if ($LASTEXITCODE) { throw "Harness ARM32 compilation failed ($LASTEXITCODE)" }
+          $objects = @(Get-ChildItem -LiteralPath $objDir -Filter '*.obj' -Recurse)
+          foreach ($name in @('App.xaml.obj', 'MainPage.xaml.obj', 'pch.obj')) {
+              if ($name -notin $objects.Name) { throw "Expected host object missing: $name" }
+          }
+          foreach ($object in $objects) {
+              $bytes = [IO.File]::ReadAllBytes($object.FullName)
+              $offset = if ([BitConverter]::ToUInt16($bytes, 0) -eq 0 -and
+                  [BitConverter]::ToUInt16($bytes, 2) -eq 0xffff) { 6 } else { 0 }
+              if ([BitConverter]::ToUInt16($bytes, $offset) -ne 0x1c4) {
+                  throw "Expected ARM32 COFF in $($object.Name)"
+              }
+          }
+          Write-Host "Verified $($objects.Count) ARM32 host objects: $($objects.Name -join ', ')"
