@@ -2439,6 +2439,11 @@ void MainPage::OnDisplayAwakeTick(Platform::Object^ sender, Platform::Object^ e)
     m_displayRequestActive = false;
 }
 
+static int IsNavigationCancelled(void* flag)
+{
+    return static_cast<std::atomic<bool>*>(flag)->load(std::memory_order_relaxed);
+}
+
 void MainPage::SignalNavigationCancellation()
 {
     if (m_navigationCancelled) {
@@ -2570,9 +2575,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                 WriteStage(("before-load " + surl).c_str());
                 WriteMemLog("before-load url=" + surl + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
                 int netRc = WebCoreSessionLoadInterruptible(surl.c_str(), ew, eh, rgba->data(),
-                    [](void* flag) -> int {
-                        return static_cast<std::atomic<bool>*>(flag)->load(std::memory_order_relaxed);
-                    }, cancelled.get());
+                    IsNavigationCancelled, cancelled.get());
                 if (cancelled->load(std::memory_order_relaxed)) return;
                 // Apotheosis (M4): peak right after the load, still before title/diag/compositing
                 // queries — if the OS kills us in those, mem.txt already carries the number.
@@ -3151,7 +3154,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
     // which opens the context card instead. Negative = the probe never ran (no session/busy).
     auto ctxDragWidget = std::make_shared<int>(-1000);
 
-    WebEngine::instance().post([disp, self, px, py, linkHit, prevUrl, mySeq, longPress, clickCount, ctxUrl, ctxDragWidget]() {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_navigationCancelled = cancelled;
+    WebEngine::instance().post([disp, self, px, py, linkHit, prevUrl, mySeq, longPress, clickCount, ctxUrl, ctxDragWidget, cancelled]() {
+        if (IsNavigationCancelled(cancelled.get())) return;
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         unsigned hashBefore = WebCoreGetFrameHash();
@@ -3209,9 +3215,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                 else
                     rc = wantsDrag;
             } else
-                rc = (clickCount >= 2 ? WebCoreClickAtCount(px, py, clickCount, rgba->data())
-                                      : WebCoreClickAt(px, py, rgba->data()));
+                rc = WebCoreClickAtCountInterruptible(px, py, clickCount, rgba->data(),
+                    IsNavigationCancelled, cancelled.get());
         } catch (...) { rc = -1000; }
+        if (IsNavigationCancelled(cancelled.get())) return;
         // Apotheosis (crash fix, 0.1.9.49): the viewport this frame was rendered at, read next to
         //   the call that produced it - see PresentSoftwareFrame.
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
@@ -3247,9 +3254,9 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
         int ctxRcCopy = ctxRc;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, changedCopy, inputKind, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, changedCopy, inputKind, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress, cancelled]() {
                     MainPage^ s = self.Get(); if (!s) return;
-                    if (s->m_opSeq != mySeq) {
+                    if (s->m_opSeq != mySeq || IsNavigationCancelled(cancelled.get())) {
                         // Apotheosis (review fix, 0.1.9.48): the hold this answer belongs to is over,
                         //   so its pending flag has to go with it - otherwise the next pan or layout
                         //   move traces `ctx dismiss ... pending=1` for a hold that ended long ago,
@@ -3258,6 +3265,7 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                         if (longPress && s->m_ctxPendingSeq == mySeq) s->m_ctxPending = false;
                         return;   // 已被取代/看门狗复位,丢弃迟到回调
                     }
+                    s->m_navigationCancelled.reset();
                     s->m_interacting = false;
                     if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
                     // Apotheosis (link context menu, 0.1.9.42): the hold was over a link, so the

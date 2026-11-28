@@ -218,6 +218,8 @@ int WebCoreClickAt(int x, int y, uint8_t* outRGBA);   // (x,y) = bitmap/viewport
 // not-zoomable), so the page still gets the real dblclick a two-click page expects.
 // WebCoreClickAt above is unchanged (equivalent to clickCount=1).
 int WebCoreClickAtCount(int x, int y, int clickCount, uint8_t* outRGBA);
+int WebCoreClickAtCountInterruptible(int x, int y, int clickCount, uint8_t* outRGBA,
+                                     WebCoreLoadCancellationCheck shouldCancel, void* context);
 int WebCoreScrollBy(int dx, int dy, uint8_t* outRGBA); // dx>0 right, dy>0 down
 
 // Apotheosis (instant pan): where the main frame actually is. The harness applies a touch pan to

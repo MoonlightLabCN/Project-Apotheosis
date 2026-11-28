@@ -5475,7 +5475,8 @@ static void holdPump(WebCore::LocalFrame& frame, WebCore::Page* pageForRendering
 // EventHandler dispatches 'dblclick' off exactly this number, see PlatformMouseEvent::clickCount())
 // can share every line of this with the ordinary single click. WebCoreClickAt below is unchanged
 // (clickCount=1); no existing caller's signature moves.
-static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA)
+static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA,
+                       WebCoreLoadCancellationCheck shouldCancel = nullptr, void* cancellationContext = nullptr)
 {
     using namespace WebCore;
     if (!outRGBA)
@@ -5487,6 +5488,8 @@ static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA)
     g_inPump = true;
     PumpGuard guard;   // 任何返回路径复位 g_inPump
     PerfOpGuard perfOp("click", nullptr, 0, 0);   // M4
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
 
     RefPtr<LocalFrame> lf = g_session->mainFrame;
     RefPtr<LocalFrameView> view = lf->view();
@@ -5590,7 +5593,12 @@ static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA)
     {
         PerfPhase perfSettle(&g_perfCur.settle);   // M4
         pumpLoop(*lf, &g_session->load.mainDone, /*allowEarlyStopWithoutNav*/ true,
-                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, /*pageForRendering*/ g_session->page.get());
+                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, g_session->page.get(),
+                 shouldCancel, cancellationContext);
+    }
+    if (shouldCancel && shouldCancel(cancellationContext)) {
+        teardownSession();
+        return kErrLoadCancelled;
     }
 
     // 导航会重建 view/frame,重新校验 + 重取。
@@ -5635,6 +5643,12 @@ int WebCoreClickAt(int x, int y, uint8_t* outRGBA)
 int WebCoreClickAtCount(int x, int y, int clickCount, uint8_t* outRGBA)
 {
     return clickAtImpl(x, y, clickCount, outRGBA);
+}
+
+int WebCoreClickAtCountInterruptible(int x, int y, int clickCount, uint8_t* outRGBA,
+                                     WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
+{
+    return clickAtImpl(x, y, clickCount, outRGBA, shouldCancel, cancellationContext);
 }
 
 // 垂直滚动 dy 像素(正=向下)并重绘。每 tick isolatedUpdateRendering 驱动 IntersectionObserver,
