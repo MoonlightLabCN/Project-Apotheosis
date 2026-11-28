@@ -1,0 +1,106 @@
+name: ARM32 UWP runner experiment
+
+on:
+  push:
+    branches: [codex/arm32-uwp-runner-experiment]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify the ARM32 toolchain and generate project XAML
+        shell: pwsh
+        run: |
+          $drive = Get-PSDrive -Name ((Get-Location).Drive.Name)
+          Write-Host ('Workspace free space: {0:N1} GiB' -f ($drive.Free / 1GB))
+          $tc = & .\port\resolve-arm32-toolchain.ps1
+          foreach ($required in @(
+              "$($tc.MSVCRoot)\lib\arm\store",
+              "$($tc.SdkRoot)\bin\$($tc.SdkVersion)\x64\makeappx.exe",
+              "$($tc.SdkRoot)\Extension SDKs\WindowsMobile\$($tc.SdkVersion)\SDKManifest.xml",
+              $tc.ClangCl,
+              $tc.LldLink
+          )) {
+              if (-not $required -or -not (Test-Path -LiteralPath $required)) {
+                  throw "Required ARM32 UWP component missing: $required"
+              }
+              Write-Host "Found $required"
+          }
+          & pwsh -NoProfile -File .\port\gen-xaml-codebehind.ps1
+          if ($LASTEXITCODE) { throw "Project XAML fallback generation failed ($LASTEXITCODE)" }
+
+      - name: Cross-compile, link and pack an unsigned ARM32 sample
+        shell: pwsh
+        run: |
+          $tc = & .\port\resolve-arm32-toolchain.ps1 -Quiet
+          $sdk = $tc.SdkRoot
+          $ver = $tc.SdkVersion
+          $env:INCLUDE = @(
+              "$($tc.MSVCRoot)\include", "$sdk\Include\$ver\ucrt",
+              "$sdk\Include\$ver\shared", "$sdk\Include\$ver\um", "$sdk\Include\$ver\winrt"
+          ) -join ';'
+          $repo = (Get-Location).Path
+          $out = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\apotheosis-probe"
+          $layout = New-Item -ItemType Directory -Path "$($out.FullName)\layout"
+          $makeAppx = "$sdk\bin\$ver\x64\makeappx.exe"
+          Push-Location $out.FullName
+          try {
+              & $tc.ClExe /nologo /c /std:c++17 /EHsc /utf-8 /DWINAPI_FAMILY=WINAPI_FAMILY_APP "$repo\tests\psl\psl-test.cpp" /Fopsl-arm.obj
+              if ($LASTEXITCODE) { throw "MSVC ARM32 project-source compile failed ($LASTEXITCODE)" }
+              @'
+          #include <windows.h>
+          extern "C" DWORD probe() { return GetCurrentProcessId(); }
+          '@ | Set-Content -Encoding ascii probe.cpp
+
+              & $tc.ClangCl --target=thumbv7-unknown-windows-msvc /nologo /c /GS- /Zl /DWINAPI_FAMILY=WINAPI_FAMILY_APP probe.cpp /Foprobe.obj
+              if ($LASTEXITCODE) { throw "clang-cl ARM32 compile failed ($LASTEXITCODE)" }
+              & $tc.LldLink /machine:arm /subsystem:windows /appcontainer /nodefaultlib /entry:probe /out:layout\Probe.exe "$sdk\Lib\$ver\um\arm\WindowsApp.lib" probe.obj
+              if ($LASTEXITCODE) { throw "lld-link ARM32 UWP link failed ($LASTEXITCODE)" }
+
+              $bytes = [IO.File]::ReadAllBytes("$($layout.FullName)\Probe.exe")
+              $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+              $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+              $dllFlags = [BitConverter]::ToUInt16($bytes, $pe + 24 + 70)
+              if ($machine -ne 0x1c4 -or ($dllFlags -band 0x1000) -eq 0) {
+                  throw ('Unexpected PE machine 0x{0:X4} or DLL characteristics 0x{1:X4}' -f $machine, $dllFlags)
+              }
+              Write-Host ('PE machine 0x{0:X4} (ARMNT); AppContainer flag present' -f $machine)
+
+              Copy-Item "$repo\harness\Assets" layout -Recurse
+              $manifest = (Get-Content "$repo\harness\Package.appxmanifest" -Raw).
+                  Replace('EdgeHTMLReborn.Harness', 'Apotheosis.RunnerProbe').
+                  Replace('CN=EdgeHTMLReborn', 'CN=ApotheosisRunnerProbe').
+                  Replace('$targetnametoken$.exe', 'Probe.exe').
+                  Replace('x-generate', 'en-US')
+              Set-Content layout\AppxManifest.xml $manifest -Encoding utf8
+              & $makeAppx pack /d layout /p ARM32-UWP-Probe.appx /o
+              if ($LASTEXITCODE) { throw "MakeAppx pack failed ($LASTEXITCODE)" }
+              & $makeAppx unpack /p ARM32-UWP-Probe.appx /d unpacked /o
+              if ($LASTEXITCODE) { throw "MakeAppx unpack failed ($LASTEXITCODE)" }
+              [xml]$packed = Get-Content unpacked\AppxManifest.xml -Raw
+              if ($packed.Package.Identity.ProcessorArchitecture -ne 'arm') {
+                  throw 'AppX manifest does not declare ARM'
+              }
+              if ((Get-FileHash layout\Probe.exe).Hash -ne (Get-FileHash unpacked\Probe.exe).Hash) {
+                  throw 'AppX payload hash mismatch'
+              }
+              Write-Host "Verified the unsigned ARM test package at $((Get-Item ARM32-UWP-Probe.appx).Length) bytes"
+          } finally {
+              Pop-Location
+          }
+
+      - name: Upload the unsigned sample package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARM32-UWP-Probe
+          path: ${{ runner.temp }}/apotheosis-probe/ARM32-UWP-Probe.appx
+          if-no-files-found: error
+          retention-days: 7
