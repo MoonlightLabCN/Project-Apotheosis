@@ -1,0 +1,113 @@
+name: Full ARM32 UWP AppX
+
+on:
+  push:
+    branches: [codex/arm32-uwp-runner-experiment]
+    paths:
+      - '.github/workflows/arm32-uwp-full.yml'
+      - '.github/scripts/apotheosis-*'
+      - 'harness/**'
+      - 'port/**'
+      - 'wk-winuwp.patch'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    env:
+      VCPKG_DISABLE_METRICS: 1
+      APO_VCPKG_COMMIT: f49ff4268a1b0c6e7033d414944391841dbc0fc7
+      APO_WEBKIT_COMMIT: 5220e80b97a253c60ed899361654142ab5021998
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Apotheosis
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            C:/vcpkg/installed
+            C:/vcpkg/downloads
+            ~/AppData/Local/vcpkg/archives
+          key: apotheosis-host-deps-v1-${{ env.APO_VCPKG_COMMIT }}
+
+      - name: Restore WebKit build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: Apotheosis/build-clang-gpu
+          key: apotheosis-webkit-v1-${{ env.APO_WEBKIT_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/.github/scripts/apotheosis-build.ps1') }}
+
+      - name: Provision the ARM32 headers, import libraries and assets
+        shell: pwsh
+        working-directory: Apotheosis
+        run: ./.github/scripts/apotheosis-dependencies.ps1
+
+      - name: Cache the installed dependencies for build retries
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:/vcpkg/installed
+            C:/vcpkg/downloads
+            ~/AppData/Local/vcpkg/archives
+          key: apotheosis-host-deps-v1-${{ env.APO_VCPKG_COMMIT }}
+
+      - name: Fetch and patch the pinned WebKit sources
+        shell: pwsh
+        working-directory: Apotheosis
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          git -c core.longpaths=true clone --depth 1 --filter=blob:none --no-checkout --branch webkitgtk-2.54.0 https://github.com/WebKit/WebKit.git WebKit
+          git -C WebKit config core.longpaths true
+          git -C WebKit sparse-checkout set Source Tools
+          git -C WebKit checkout --detach $env:APO_WEBKIT_COMMIT
+          $patch = Join-Path (Get-Location) 'wk-winuwp.patch'
+          git -C WebKit apply --check $patch
+          git -C WebKit apply --whitespace=nowarn $patch
+
+      - name: Configure and compile WebKit
+        shell: pwsh
+        working-directory: Apotheosis
+        run: ./.github/scripts/apotheosis-build.ps1 -Mode Engine
+
+      - name: Save completed WebKit build cache
+        uses: actions/cache/save@v4
+        with:
+          path: Apotheosis/build-clang-gpu
+          key: apotheosis-webkit-v1-${{ env.APO_WEBKIT_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/.github/scripts/apotheosis-build.ps1') }}
+
+      - name: Compile the port and build the signed ARM32 AppX
+        shell: pwsh
+        working-directory: Apotheosis
+        env:
+          APO_PACKAGE_DIR: ${{ runner.temp }}/apotheosis-package
+        run: ./.github/scripts/apotheosis-build.ps1 -Mode Package
+
+      - name: Upload the complete signed browser
+        uses: actions/upload-artifact@v4
+        with:
+          name: Project-Apotheosis-ARM32-AppX
+          path: ${{ runner.temp }}/apotheosis-package
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ARM32-build-diagnostics
+          path: |
+            Apotheosis/*.log
+            Apotheosis/build-clang-gpu/CMakeCache.txt
+            Apotheosis/build-clang-gpu/CMakeFiles/CMakeConfigureLog.yaml
+            C:/vcpkg/buildtrees/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

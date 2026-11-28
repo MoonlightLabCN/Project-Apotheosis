@@ -1,0 +1,101 @@
+param([Parameter(Mandatory)][ValidateSet('Engine','Package')][string]$Mode)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$ProgressPreference = 'SilentlyContinue'
+$root = (Get-Location).Path
+$toolchain = & .\port\resolve-arm32-toolchain.ps1
+$msvc = $toolchain.MSVCRoot
+$sdk = $toolchain.SdkRoot
+$version = $toolchain.SdkVersion
+$sdkTools = "$sdk\bin\$version\x64"
+$target = 'C:\vcpkg\installed\arm-uwp'
+$hostTools = 'C:\vcpkg\installed\x64-windows\tools\gperf'
+$icu = 'C:\icu-arm-uwp'
+$build = Join-Path $root 'build-clang-gpu'
+
+$env:INCLUDE = @("$msvc\include", "$sdk\Include\$version\ucrt", "$sdk\Include\$version\shared",
+    "$sdk\Include\$version\um", "$sdk\Include\$version\winrt", "$sdk\Include\$version\cppwinrt") -join ';'
+$env:LIB = @("$msvc\lib\arm\store", "$msvc\lib\arm", "$sdk\Lib\$version\ucrt\arm", "$sdk\Lib\$version\um\arm") -join ';'
+$env:Path = "$msvc\bin\Hostx64\arm;$msvc\bin\Hostx64\x64;$sdkTools;$hostTools;C:\Program Files\LLVM\bin;$env:Path;C:\Program Files\Git\usr\bin"
+$env:VSCMD_ARG_TGT_ARCH = 'arm'
+$env:WindowsSDKVersion = "$version\"
+$env:VCToolsVersion = "$($toolchain.MSVCVersion)"
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
+$env:MSYS2_ARG_CONV_EXCL = '/nologo;/EP;/TP'
+$env:PKG_CONFIG_PATH = "$target\lib\pkgconfig-none"
+
+if ($Mode -eq 'Engine') {
+    $sqliteVersion = '3540100'
+    $sqliteArchive = Join-Path $env:RUNNER_TEMP "sqlite-autoconf-$sqliteVersion.tar.gz"
+    curl.exe --fail --silent --show-error --retry 3 --location "https://sqlite.org/2026/sqlite-autoconf-$sqliteVersion.tar.gz" --output $sqliteArchive
+    $sqliteHash = '3df4348f54f5cd0554eec6d91e1d08a70535b7b78f497b2c6f24910b5087f6ef70483c9e35fa388bd8f38483cb8d1cb84e98ccdd58b9f525a10e0cf48c8c6742'
+    if ((Get-FileHash $sqliteArchive -Algorithm SHA512).Hash -ne $sqliteHash) { throw 'SQLite source digest mismatch' }
+    tar -xf $sqliteArchive -C $env:RUNNER_TEMP
+    $sqlite = Join-Path $env:RUNNER_TEMP "sqlite-autoconf-$sqliteVersion"
+    Copy-Item "$sqlite\sqlite3.h", "$sqlite\sqlite3ext.h" "$target\include" -Force
+    & $toolchain.ClExe /nologo /c /O2 /MD /utf-8 /DWINAPI_FAMILY=WINAPI_FAMILY_APP /DSQLITE_OS_WINRT=1 /DSQLITE_OMIT_LOAD_EXTENSION /DSQLITE_ENABLE_FTS5 "/Fo$sqlite\sqlite3.obj" "$sqlite\sqlite3.c"
+    & $toolchain.LibExe /nologo /machine:ARM "/out:$target\lib\sqlite3.lib" "$sqlite\sqlite3.obj"
+
+    $optionsFile = Join-Path $root 'WebKit\Source\cmake\OptionsWinUWP.cmake'
+    $optionsText = Get-Content $optionsFile -Raw
+    $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
+    $bison = Get-Command win_bison,bison -ErrorAction SilentlyContinue | Select-Object -First 1
+    $python = (Get-Command python).Source
+    $ninja = (Get-Command ninja).Source
+    $ruby = (Get-Command ruby).Source
+    $perl = 'C:\Program Files\Git\usr\bin\perl.exe'
+    $arguments = @(
+        '-S', "$root\WebKit", '-B', $build, '-G', 'Ninja',
+        '-DPORT=WinUWP', '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
+        "-DCMAKE_MAKE_PROGRAM=$ninja", "-DCMAKE_LINKER=$($toolchain.LldLink)",
+        "-DCMAKE_TOOLCHAIN_FILE=$root\port\Toolchain-ARM32-UWP-clang.cmake",
+        '-DCMAKE_PREFIX_PATH=C:/icu-arm-uwp;C:/vcpkg/installed/arm-uwp',
+        '-DICU_ROOT=C:/icu-arm-uwp', '-DOPENSSL_ROOT_DIR=C:/vcpkg/installed/arm-uwp',
+        "-DPKG_CONFIG_EXECUTABLE=$root\port\pkg-config-shim.cmd",
+        "-DPerl_EXECUTABLE=$perl", "-DPERL_EXECUTABLE=$perl", "-DPython_EXECUTABLE=$python",
+        "-DRuby_EXECUTABLE=$ruby", "-DBISON_EXECUTABLE=$($bison.Source)",
+        "-DGPERF_EXECUTABLE=$hostTools\gperf.exe",
+        '-DENABLE_STATIC_JSC=ON', '-DENABLE_C_LOOP=OFF', '-DENABLE_JIT=ON', '-DAPOTHEOSIS_JIT=ON',
+        '-DENABLE_DFG_JIT=OFF', '-DENABLE_FTL_JIT=OFF', '-DENABLE_SAMPLING_PROFILER=OFF',
+        '-DUSE_SYSTEM_MALLOC=ON', '-DAPOTHEOSIS_GPU=ON'
+    )
+    cmake @arguments 2>&1 | Tee-Object "$root\configure-winuwwp.log"
+    cmake --build $build --target WebCore --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
+    return
+}
+
+python .\.github\scripts\apotheosis-driver.py $root 2>&1 | Tee-Object "$root\compile-port.log"
+New-Item -ItemType Directory -Path $env:APO_PACKAGE_DIR -Force | Out-Null
+[xml]$manifest = Get-Content "$root\harness\Package.appxmanifest" -Raw
+$identity = $manifest.Package.Identity
+$packageName = "Harness_$($identity.Version)_ARM"
+$certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $identity.Publisher -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256 -KeyExportPolicy Exportable
+$password = ConvertTo-SecureString -String 'apotheosis' -Force -AsPlainText
+$keyFile = "$root\harness\Harness_TemporaryKey.pfx"
+Export-PfxCertificate -Cert $certificate -FilePath $keyFile -Password $password | Out-Null
+$cerFile = Join-Path $env:APO_PACKAGE_DIR "$packageName.cer"
+Export-Certificate -Cert $certificate -FilePath $cerFile | Out-Null
+Import-Certificate -FilePath $cerFile -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+
+& .\port\build-harness.ps1 -XamlMode Fallback -VCToolsVersion $toolchain.MSVCVersion -EngineBuildDir $build -DriverDir $build
+if ($LASTEXITCODE -ne 0) { throw "Harness build exited with $LASTEXITCODE" }
+$package = Get-ChildItem "$root\harness" -Recurse -Filter "$packageName.appx" | Select-Object -First 1
+if (-not $package) { throw 'MSBuild did not produce the requested AppX' }
+$appx = Join-Path $env:APO_PACKAGE_DIR "$packageName.appx"
+Copy-Item $package.FullName $appx
+& "$sdkTools\signtool.exe" verify /pa /v $appx
+& "$sdkTools\makeappx.exe" unpack /p $appx /d "$env:RUNNER_TEMP\apotheosis-unpacked" /o
+[xml]$packed = Get-Content "$env:RUNNER_TEMP\apotheosis-unpacked\AppxManifest.xml" -Raw
+if ($packed.Package.Identity.ProcessorArchitecture -ne 'arm' -or $packed.Package.Identity.Version -ne $identity.Version) {
+    throw 'The built package does not match the requested version and architecture'
+}
+$payload = Join-Path $env:RUNNER_TEMP 'apotheosis-unpacked\Harness.exe'
+$pe = [IO.File]::ReadAllBytes($payload)
+$peOffset = [BitConverter]::ToInt32($pe, 0x3c)
+if ([BitConverter]::ToUInt16($pe, $peOffset + 4) -ne 0x1c4 -or $pe.Length -lt 10MB) {
+    throw 'The package does not contain the ARM32 browser engine and host'
+}
+Get-FileHash $appx, $cerFile | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
+    Set-Content -Encoding ascii (Join-Path $env:APO_PACKAGE_DIR 'SHA256SUMS.txt')
+Write-Host "Verified $packageName.appx, ARM32, $((Get-Item $appx).Length) bytes."
