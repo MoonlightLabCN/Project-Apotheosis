@@ -76,6 +76,8 @@ enum UIRequestKind : int {
     // Reserved; keep the numbering stable, the shell switches on it:
     //   (8 is taken: new window)
     UIRequestNewWindow   = 8,
+    UIRequestDownload    = 9,
+    UIRequestPdf         = 10,
 };
 
 // Session generation. Bumped on every session teardown/create so a reply that
@@ -129,6 +131,8 @@ uint64_t enqueueAlert(const std::string& utf8Message);
 // WindowProxy for a second, simultaneously-running Page. See PortChromeClient.h
 // for the opener/noopener consequences of that.
 uint64_t enqueueNewWindow(const std::string& utf8Url);
+// One-way resource request. Payload is the URL followed by a newline and a suggested filename.
+void enqueueResourceTransfer(const std::string& utf8Url, const std::string& utf8Name, bool previewPdf);
 
 // Pop the oldest pending request. Returns UIRequestNone when there is nothing to
 // do. `payload` is request-specific UTF-8:

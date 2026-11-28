@@ -138,9 +138,9 @@ bool popRequestLocked(int& outKind, uint64_t& outId, std::string& outPayload, bo
         outId = request.id;
         outPayload = request.payload;
 
-        // Alerts and new-window requests get no reply, so they never enter the
-        // in-flight set (nothing in the engine is waiting on an answer).
-        if (request.kind != UIRequestAlert && request.kind != UIRequestNewWindow) {
+        // One-way requests never enter the in-flight set.
+        if (request.kind != UIRequestAlert && request.kind != UIRequestNewWindow
+            && request.kind != UIRequestDownload && request.kind != UIRequestPdf) {
             while (inFlight().size() >= maxInFlight) {
                 if (RefPtr chooser = inFlight().front().chooser)
                     chooser->cancelFileChoosing();
@@ -715,7 +715,7 @@ void cancelSelectPopup(uint64_t id)
 }
 
 
-uint64_t enqueueNewWindow(const std::string& utf8Url)
+static uint64_t enqueueOneWayRequest(UIRequestKind kind, const std::string& message)
 {
     ASSERT(isMainThread());
     std::lock_guard<std::mutex> lock(g_queueMutex);
@@ -725,13 +725,23 @@ uint64_t enqueueNewWindow(const std::string& utf8Url)
 
     PendingRequest request;
     request.id = g_nextRequestId++;
-    request.kind = UIRequestNewWindow;
+    request.kind = kind;
     request.generation = g_sessionGeneration;
-    request.payload = utf8Url;
+    request.payload = message;
 
     uint64_t id = request.id;
     queued().push_back(WTF::move(request));
     return id;
+}
+
+uint64_t enqueueNewWindow(const std::string& utf8Url)
+{
+    return enqueueOneWayRequest(UIRequestNewWindow, utf8Url);
+}
+
+void enqueueResourceTransfer(const std::string& utf8Url, const std::string& utf8Name, bool previewPdf)
+{
+    enqueueOneWayRequest(previewPdf ? UIRequestPdf : UIRequestDownload, utf8Url + '\n' + utf8Name);
 }
 
 bool takeNextUIRequest(int& outKind, uint64_t& outId, std::string& outPayload)

@@ -203,6 +203,8 @@ void WebCoreClearCookies();
 // Load a URL into a persistent session, then forward clicks/scroll to the live
 // document so buttons/forms/links work via real events and lazy images load on
 // scroll. All calls must be serialized on the single engine thread. 0 on success.
+// Navigation was handled by the shell (a download or an inline PDF). No pixels were written.
+enum { WEBCORE_LOAD_HANDLED = 1 };
 int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA);
 // The callback runs on the engine thread and may be called during the load pump.
 // A nonzero result cancels the load (-16) and tears down its partial session.
@@ -484,6 +486,8 @@ enum WebCoreInputKind {
 int WebCoreFocusedInputKind(void);
 int WebCoreFocusedEditable();                         // 1 if an editable element is focused
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA);   // insert text into focused editable
+// Replace the old IME suffix with the new suffix in one edit/render pass.
+int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA);
 int WebCoreKeyAction(int action, uint8_t* outRGBA);   // 0=Backspace, 1=Enter
 void WebCoreSetUserAgentMobile(int mobile);           // 1=mobile iPhone UA (default), 0=desktop Edge UA
 void WebCoreSetUserAgentString(const char* ua);       // custom UA override (non-empty wins over mobile/desktop; empty clears)

@@ -742,12 +742,12 @@ static void DispatchClipboardWrite(CoreDispatcher^ disp)
     } catch (...) {}
 }
 
-void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> self)
+void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> self, unsigned long long operation)
 {
     DispatchClipboardWrite(disp);
     for (;;) {
         unsigned long long id = 0;
-        char payload[2048] = "";
+        char payload[8192] = "";
         int kind = 0;
         try { kind = WebCoreTakeUIRequest(&id, payload, sizeof payload); } catch (...) { return; }
         if (kind <= 0)
@@ -755,9 +755,9 @@ void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> 
         auto text = std::make_shared<std::string>(payload);
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, kind, id, text]() {
+                ref new DispatchedHandler([self, kind, id, text, operation]() {
                     MainPage^ s = self.Get();
-                    if (!s) return;
+                    if (!s || ((kind == 9 || kind == 10) && operation && s->m_opSeq != operation)) return;
                     s->OnEngineUIRequest(kind, id, *text);
                 }));
         } catch (...) {
@@ -2455,6 +2455,7 @@ void MainPage::SignalNavigationCancellation()
 void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup)
 {
     HoldDisplayAwake();
+    ClosePdf();
     std::wstring wurl = url ? std::wstring(url->Data()) : L"about:home";
     const bool isHome = wurl.empty() || wurl == L"about:home";
     SignalNavigationCancellation();
@@ -2560,6 +2561,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
         const int ew = kW, eh = kH;
         NoteEngineFrameSize(ew, eh);   // all three calls below set the engine's viewport to it
         int rc = -999;
+        bool contentHandled = false;
         bool loadOk = false;   // 网络加载是否真成功(区别于错误页渲染成功),决定是否进历史
         bool sessionActive = false;   // 是否建立了引擎常驻会话(决定点击转发/翻页按钮)
         int comp = 0;                 // 本页合成是否在跑(根图层已附)→ UI 侧据此选 GPU 面/软件面
@@ -2583,7 +2585,9 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                 char t[512] = ""; WebCoreGetTitle(t, sizeof t);
                 char diag[4096] = ""; WebCoreGetDiag(diag, sizeof diag);
                 char err[512] = ""; WebCoreGetLastError(err, sizeof err);   // curl 错误码+描述(失败时)
-                try { comp = WebCoreEnableCompositing(); } catch (...) {}   // M1 验证:合成是否在跑(根图层已附)
+                if (netRc == 0) {
+                    try { comp = WebCoreEnableCompositing(); } catch (...) {}
+                }
                 // 失败原因也写进 stage.txt(原来只进错误页,拉不到)→ 远程诊断"加载失败"必看。
                 WriteStage(("after-load url=" + surl + " rc=" + std::to_string(netRc)
                             + " compositing=" + std::to_string(comp)
@@ -2604,6 +2608,8 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                     char fu[1024] = "";
                     if (WebCoreGetUrl(fu, sizeof fu) > 0 && fu[0])
                         finalUrl = Utf8ToWide(fu);
+                } else if (netRc == WEBCORE_LOAD_HANDLED) {
+                    contentHandled = true;
                 } else {
                     std::string errHtml = MakeErrorHtml(surl, err);
                     *staticHtml = errHtml;   // Apotheosis: re-renderable on a rotation, like the start page
@@ -2629,18 +2635,28 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
             }
         } catch (...) {}
 
-        DrainUIRequests(disp, self);   // 0.1.9:页面加载期间脚本也可能弹 alert / 开文件选择
+        DrainUIRequests(disp, self, mySeq);   // 0.1.9:页面加载期间脚本也可能弹 alert / 开文件选择
 
         auto titleCopy = std::make_shared<std::wstring>(title);
         auto finalUrlCopy = std::make_shared<std::wstring>(finalUrl);
         bool ok = (rc == 0);   // 渲染是否成功(决定是否贴图)
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, comp, links, staticHtml, mySeq, cancelled]() {
+                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, contentHandled, comp, links, staticHtml, mySeq, cancelled]() {
                     MainPage^ s = self.Get();
                     if (!s) return;
                     if (s->m_opSeq != mySeq || cancelled->load(std::memory_order_relaxed)) return;
                     s->m_navigationCancelled.reset();
+                    if (contentHandled) {
+                        if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
+                        s->m_sessionActive = false;
+                        s->StopLiveMode();
+                        s->m_staticHtml.clear();
+                        s->m_pageLinks.clear();
+                        s->HideTabSnapshot();
+                        s->SetLoading(false);
+                        return;
+                    }
                     s->AdoptFinalUrl(*finalUrlCopy);   // 0.1.9:先认定最终 URL,再让下面各处用它
                     // Apotheosis (landscape, 0.1.9.43): what a viewport change has to re-render for
                     //   this page, if anything. Empty = a live session, which WebCoreResize handles.
@@ -2875,6 +2891,7 @@ void MainPage::DtapCompleteSecond()
 
 void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     HideSuggestions();   // 点页面即收起地址栏建议下拉(否则只能靠导航/清空关 → "关不掉")
     // 取相对 ContentArea(承接手势/点击的层,始终参与布局)的坐标。★ 不能用 RenderImage:直呈现模式下它被
     //   Collapsed(让位给 GpuPanel),对已塌缩元素 GetPosition 坐标无效 → 点击错位(滚动后点底部却命中顶部)。
@@ -3048,6 +3065,7 @@ void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedR
 // watchdog, the navigation/title/link resync and the keyboard handling for an engine-side gesture.
 void MainPage::OnPageHolding(Platform::Object^, Windows::UI::Xaml::Input::HoldingRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     // Apotheosis (diagnostics 2026-09-07): one stage.txt line per Holding event, written
     //   UNCONDITIONALLY here, before any gate, with every gate's answer on it. Until now the only
     //   trace of a hold was the driver's "long-press" line, and that is emitted at the END of
@@ -3245,7 +3263,7 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
         }
         // 0.1.9:点击最容易触发 <input type=file> / alert —— 在引擎线程把引擎攒下的
         // UI 请求排空并转给 UI 线程。不阻塞、不等答复。
-        DrainUIRequests(disp, self);
+        DrainUIRequests(disp, self, mySeq);
 
         auto titleW = std::make_shared<std::wstring>(title);
         auto navW = std::make_shared<std::wstring>(navUrl);
@@ -3268,6 +3286,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                     s->m_navigationCancelled.reset();
                     s->m_interacting = false;
                     if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
+                    if (rcCopy == WEBCORE_LOAD_HANDLED) {
+                        s->SetLoading(false);
+                        return;
+                    }
                     // Apotheosis (link context menu, 0.1.9.42): the hold was over a link, so the
                     // page was never touched - there is no frame to apply, no navigation to sync and
                     // no link table to refresh. Open the menu and stop here, unless the gesture
@@ -3962,6 +3984,7 @@ void MainPage::SyncLinksAfterScroll()
 // so nothing would ever resolve Unknown and the whole gesture would buffer forever.
 void MainPage::OnImageManipStarted(Platform::Object^, Windows::UI::Xaml::Input::ManipulationStartedRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     unsigned long long gen = ++m_nestedScrollGen;
     m_nestedScrollState = NestedScrollState::Unknown;
     m_manipActive = true;   // a finger is on the glass until ManipulationCompleted (incl. inertia)
@@ -4356,6 +4379,7 @@ void MainPage::ApplyEventPresentSetting()
 // 区分点按 vs 拖拽,小位移=Tapped、越阈值=Manipulation,不会冲突)。
 void MainPage::OnImageManipDelta(Platform::Object^, Windows::UI::Xaml::Input::ManipulationDeltaRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     // Apotheosis (link context menu, 0.1.9.42): the finger is moving, so whatever this gesture
     // started as, it is a pan or a pinch now - a link menu must not appear on top of it. XAML's own
     // HoldingState::Canceled says the same thing (OnPageHolding), but it is not guaranteed to have
@@ -4839,6 +4863,7 @@ void MainPage::EndGesture(GestureEnd reason)
 // 捏合结束:把累计缩放提交给引擎(WebCoreSetPageScale 按新尺度重栅格 → 文字清晰),回 UI 后复位变换 + 显示清晰帧。
 void MainPage::OnImageManipCompleted(Platform::Object^, Windows::UI::Xaml::Input::ManipulationCompletedRoutedEventArgs^)
 {
+    if (m_pdfViewer) return;
     // Apotheosis (d982774): reset the nested-scroll gesture state regardless of pinch/pan — bumping
     // the generation also drops any WebCoreIsScrollableAt answer for this gesture that is still in
     // flight when it lands (OnImageManipStarted checks it against m_nestedScrollGen).
@@ -5217,19 +5242,14 @@ void MainPage::OnImeTextChanged(Platform::Object^, Windows::UI::Xaml::Controls::
     }
     if (m_imeSyncing || !m_imeOpen || !m_sessionActive) return;
     std::wstring cur = ImeBox->Text ? std::wstring(ImeBox->Text->Data()) : L"";
-    std::wstring prev = m_lastImeText;
+    const std::wstring& prev = m_lastImeText;
     if (cur == prev) return;
-    if (cur.size() > prev.size() && cur.compare(0, prev.size(), prev) == 0) {
-        SendKeyToEngine(0, ref new String(cur.substr(prev.size()).c_str()));   // 末尾追加
-    } else if (cur.size() < prev.size() && prev.compare(0, cur.size(), cur) == 0) {
-        int n = static_cast<int>(prev.size() - cur.size());
-        for (int i = 0; i < n; ++i) SendKeyToEngine(2, nullptr);   // 末尾退格
-    } else {
-        // 复杂编辑/IME 重排:简化为整体替换(退完旧的再插新的)。
-        for (size_t i = 0; i < prev.size(); ++i) SendKeyToEngine(2, nullptr);
-        if (!cur.empty()) SendKeyToEngine(0, ref new String(cur.c_str()));
-    }
-    m_lastImeText = cur;
+
+    size_t prefix = std::mismatch(prev.begin(), prev.end(), cur.begin(), cur.end()).first - prev.begin();
+    if (prefix && prev[prefix - 1] >= 0xd800 && prev[prefix - 1] <= 0xdbff)
+        --prefix;  // Do not split a UTF-16 surrogate pair.
+    SendKeyToEngine(0, ref new String(cur.c_str() + prefix), WideToUtf8(prev.substr(prefix)));
+    m_lastImeText = std::move(cur);
 }
 void MainPage::OnImeKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e)
 {
@@ -5242,7 +5262,7 @@ void MainPage::OnImeKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRout
         SendKeyToEngine(2, nullptr);   // 缓冲空时退格(TextChanged 不触发)
     }
 }
-void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
+void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::string& oldSuffix)
 {
     if (!m_sessionActive) return;
     CoreDispatcher^ disp = this->Dispatcher;
@@ -5252,11 +5272,11 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
     // 回调检查令牌:期间发生导航/切标签/看门狗复位后,迟到的按键帧被丢弃,不再盖掉新页面(此前无防护)。
     unsigned long long mySeq = (kind == 1) ? ++m_opSeq : m_opSeq;
     bool present = m_gpuPresent;
-    WebEngine::instance().post([disp, self, kind, utf8, mySeq, present]() {
+    WebEngine::instance().post([disp, self, kind, utf8, oldSuffix, mySeq, present]() {
         auto rgba = AcquireEngineBuffer(present);
         int rc = -999;
         try {
-            if (kind == 0) rc = WebCoreTypeText(utf8.c_str(), rgba->data());
+            if (kind == 0) rc = WebCoreReplaceImeSuffix(oldSuffix.c_str(), utf8.c_str(), rgba->data());
             else if (kind == 1) rc = WebCoreKeyAction(1, rgba->data());
             else rc = WebCoreKeyAction(0, rgba->data());
         } catch (...) { rc = -1000; }
@@ -5274,7 +5294,7 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
             int lc = WebCoreGetLinkCount();
             for (int i = 0; i < lc; ++i) { int lx=0,ly=0,lw=0,lh=0; char lu[1200]=""; if (WebCoreGetLink(i,&lx,&ly,&lw,&lh,lu,sizeof lu)) { Harness::PageLink pl; pl.x=lx; pl.y=ly; pl.w=lw; pl.h=lh; pl.url=Utf8ToWide(lu); links->push_back(std::move(pl)); } }
         }
-        DrainUIRequests(disp, self);   // 0.1.9:回车提交表单等同样会跑到脚本
+        DrainUIRequests(disp, self, mySeq);   // 0.1.9:回车提交表单等同样会跑到脚本
         auto navW = std::make_shared<std::wstring>(navUrl); auto titleW = std::make_shared<std::wstring>(title);
         int rcCopy = rc; int kindCopy = kind;
         try {
@@ -5726,67 +5746,339 @@ void MainPage::RebuildDrawerList()
     }
 }
 
-// ---- 下载 ----
-void MainPage::StartDownload(Platform::String^ url)
+// ---- Downloads and native PDF preview ----
+static std::wstring DownloadFilename(std::wstring name)
 {
-    std::wstring wurl = url->Data();
-    // 文件名:URL 最后一段(去 query),空则 index.html
-    std::wstring fn = wurl;
-    size_t q = fn.find(L'?'); if (q != std::wstring::npos) fn = fn.substr(0, q);
-    size_t sl = fn.find_last_of(L'/');
-    fn = (sl == std::wstring::npos) ? fn : fn.substr(sl + 1);
-    if (fn.empty() || fn.find(L'.') == std::wstring::npos) fn = L"index.html";
+    for (auto& ch : name) {
+        if (ch < L' ' || wcschr(L"<>:\"/\\|?*", ch))
+            ch = L'_';
+    }
+    if (name.size() > 120) {
+        const size_t dot = name.find_last_of(L'.');
+        const std::wstring extension = (dot != std::wstring::npos && name.size() - dot <= 16)
+            ? name.substr(dot) : std::wstring();
+        name.resize(120 - extension.size());
+        if (!name.empty() && name.back() >= 0xd800 && name.back() <= 0xdbff)
+            name.pop_back();
+        name += extension;
+    }
+    while (!name.empty() && (name.back() == L'.' || name.back() == L' '))
+        name.pop_back();
+    std::wstring stem = name.substr(0, name.find(L'.'));
+    while (!stem.empty() && stem.back() == L' ')
+        stem.pop_back();
+    for (auto& ch : stem)
+        ch = static_cast<wchar_t>(std::towupper(ch));
+    if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL"
+        || (stem.size() == 4 && (stem.compare(0, 3, L"COM") == 0 || stem.compare(0, 3, L"LPT") == 0)
+            && wcschr(L"123456789\u00b9\u00b2\u00b3", stem[3])))
+        name.insert(name.begin(), L'_');
+    return name.empty() ? L"download" : name;
+}
 
-    std::wstring dlDir = LocalStateDir() + L"\\Downloads";
-    CreateDirectoryW(dlDir.c_str(), nullptr);
-    // 文件名去重:同名文件已存在则追加 (1)(2)…,避免覆盖之前下载的文件。
-    std::wstring outPath = dlDir + L"\\" + fn;
-    if (GetFileAttributesW(outPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        std::wstring stem = fn, ext;
-        size_t dot = fn.find_last_of(L'.');
-        if (dot != std::wstring::npos) { stem = fn.substr(0, dot); ext = fn.substr(dot); }
-        for (int i = 1; i < 1000; ++i) {
-            std::wstring cand = stem + L"(" + std::to_wstring(i) + L")" + ext;
-            std::wstring candPath = dlDir + L"\\" + cand;
-            if (GetFileAttributesW(candPath.c_str()) == INVALID_FILE_ATTRIBUTES) { fn = cand; outPath = candPath; break; }
+void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggestedName, bool previewPdf)
+{
+    const auto failed = L8(L"无法保存下载", L"Could not save download");
+    const auto showFailure = [&] {
+        if (previewPdf && m_pdfStatus) m_pdfStatus->Text = failed;
+        else TitleText->Text = failed;
+    };
+    if (!url) return;
+    std::wstring filename = suggestedName;
+    try {
+        auto uri = ref new Windows::Foundation::Uri(url);
+        if (uri->SchemeName != L"http" && uri->SchemeName != L"https") {
+            showFailure();
+            return;
         }
+        if (filename.empty()) {
+            std::wstring path = uri->Path->Data();
+            const size_t slash = path.find_last_of(L'/');
+            filename = path.substr(slash == std::wstring::npos ? 0 : slash + 1);
+        }
+    } catch (...) {
+        showFailure();
+        return;
     }
 
-    TitleText->Text = ref new String(((g_lang == L"en" ? L"Downloading  " : L"下载中  ") + fn).c_str());
-    CoreDispatcher^ disp = this->Dispatcher;
-    Platform::Agile<MainPage^> self(this);
-    std::string u8url = ToUtf8(url);
-    std::string u8out = WideToUtf8(outPath);
-    std::wstring fnCopy = fn;
-    std::wstring urlCopy = wurl;
+    std::wstring directory;
+    if (previewPdf) {
+        filename = L"Apotheosis-preview.pdf";
+        directory = Windows::Storage::ApplicationData::Current->TemporaryFolder->Path->Data();
+    } else {
+        directory = LocalStateDir();
+        if (!directory.empty()) {
+            directory += L"\\Downloads";
+            if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                showFailure();
+                return;
+            }
+        }
+    }
+    if (directory.empty()) {
+        showFailure();
+        return;
+    }
+    filename = DownloadFilename(std::move(filename));
+    const size_t dot = filename.find_last_of(L'.');
+    const auto stem = filename.substr(0, dot);
+    const auto extension = dot == std::wstring::npos ? std::wstring() : filename.substr(dot);
+    const auto unavailable = [&](const std::wstring& path) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return true;
+        return std::any_of(m_activeDownloadPaths.begin(), m_activeDownloadPaths.end(),
+            [&](const std::wstring& active) { return _wcsicmp(active.c_str(), path.c_str()) == 0; });
+    };
+    std::wstring output;
+    for (unsigned i = 0; i < 1000; ++i) {
+        const auto candidate = i ? stem + L"(" + std::to_wstring(i) + L")" + extension : filename;
+        const auto path = directory + L"\\" + candidate;
+        if (!unavailable(path) && !unavailable(path + L".part")) {
+            output = path;
+            filename = candidate;
+            break;
+        }
+    }
+    if (output.empty()) {
+        showFailure();
+        return;
+    }
 
-    // 下载放专用线程,不占用单引擎线程(否则慢下载会阻塞导航最多 120s)。WebCoreDownload 用独立
-    // curl_easy 句柄,不设 CURLOPT_SHARE、不碰 WebKit 主线程调度,与渲染并发安全;CA(g_caBytes)
-    // 已由引擎线程的 SetupRuntimeEnv 备好(用户触发下载时主页早已加载)。
-    std::thread([disp, self, u8url, u8out, fnCopy, urlCopy]() {
-        int code = WebCoreDownload(u8url.c_str(), u8out.c_str());
-        long long sz = 0;
-        try { std::ifstream f(u8out, std::ios::binary | std::ios::ate); if (f) sz = (long long)f.tellg(); } catch (...) {}
-        std::wstring status = (code >= 200 && code < 400)
-            ? (W8(L"已完成  ", L"Done  ") + std::to_wstring(sz / 1024) + L" KB")
-            : (W8(L"失败(", L"Failed (") + std::to_wstring(code) + L")");
-        auto st = std::make_shared<std::wstring>(status);
-        auto fnC = std::make_shared<std::wstring>(fnCopy);
-        auto urlC = std::make_shared<std::wstring>(urlCopy);
+    m_activeDownloadPaths.push_back(output);
+    m_activeDownloadPaths.push_back(output + L".part");
+    if (!previewPdf)
+        TitleText->Text = ref new String((W8(L"下载中  ", L"Downloading  ") + filename).c_str());
+    const auto generation = m_pdfGeneration;
+    const std::wstring urlText(url->Data());
+    const std::string transferUrl = ToUtf8(url);
+    CoreDispatcher^ dispatcher = this->Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+    std::thread([dispatcher, self, transferUrl, urlText, output, filename, previewPdf, generation]() {
+        const int code = WebCoreDownload(transferUrl.c_str(), WideToUtf8(output).c_str());
+        WIN32_FILE_ATTRIBUTE_DATA attributes {};
+        const bool ok = code >= 200 && code < 300
+            && GetFileAttributesExW(output.c_str(), GetFileExInfoStandard, &attributes);
+        const auto length = (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, st, fnC, urlC]() {
-                    MainPage^ s = self.Get(); if (!s) return;
-                    Entry e; e.url = *urlC; e.title = *fnC; e.extra = *st;
-                    s->m_downloads.insert(s->m_downloads.begin(), e);
-                    if (s->m_downloads.size() > 100) s->m_downloads.resize(100);
-                    s->SaveDownloads();
-                    s->TitleText->Text = ref new String((*fnC + L"  " + *st).c_str());
-                    if (s->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && s->m_tab == DrawerTab::Downloads)
-                        s->RebuildDrawerList();
+            dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                [self, urlText, output, filename, previewPdf, generation, ok, code, length]() {
+                    MainPage^ page = self.Get();
+                    if (!page) return;
+                    const auto staging = output + L".part";
+                    auto& active = page->m_activeDownloadPaths;
+                    active.erase(std::remove_if(active.begin(), active.end(),
+                        [&](const std::wstring& path) { return path == output || path == staging; }), active.end());
+                    if (previewPdf) {
+                        if (generation != page->m_pdfGeneration || !page->m_pdfViewer) {
+                            if (ok) DeleteFileW(output.c_str());
+                        } else if (ok) {
+                            page->LoadPdfFile(output, generation);
+                        } else {
+                            page->m_pdfStatus->Text = L8(L"无法下载 PDF", L"Could not download PDF");
+                        }
+                        return;
+                    }
+                    const std::wstring status = ok
+                        ? W8(L"已完成  ", L"Done  ") + std::to_wstring(length / 1024) + L" KB"
+                        : W8(L"失败 (", L"Failed (") + std::to_wstring(code) + L")";
+                    Entry entry;
+                    entry.url = urlText;
+                    entry.title = filename;
+                    entry.extra = status;
+                    page->m_downloads.insert(page->m_downloads.begin(), std::move(entry));
+                    if (page->m_downloads.size() > 100) page->m_downloads.resize(100);
+                    page->SaveDownloads();
+                    page->TitleText->Text = ref new String((filename + L"  " + status).c_str());
+                    if (page->Drawer->Visibility == Visibility::Visible && page->m_tab == DrawerTab::Downloads)
+                        page->RebuildDrawerList();
                 }));
-        } catch (...) {}
+        } catch (...) {
+            if (previewPdf && ok) DeleteFileW(output.c_str());
+        }
     }).detach();
+}
+
+void MainPage::ShowPdf(Platform::String^ url)
+{
+    ClosePdf();
+    EndGesture(GestureEnd::Navigate);
+    DismissKeyboardForOverlay();
+    StopLiveMode();
+    const std::wstring finalUrl(url->Data());
+    if (m_interacting || !m_loading) {
+        if (m_currentUrl != finalUrl) {
+            if (m_navIndex >= 0 && m_navIndex + 1 < static_cast<int>(m_navStack.size()))
+                m_navStack.erase(m_navStack.begin() + m_navIndex + 1, m_navStack.end());
+            m_navStack.push_back(finalUrl);
+            m_navIndex = static_cast<int>(m_navStack.size()) - 1;
+        }
+    } else {
+        AdoptFinalUrl(finalUrl);
+    }
+    m_currentUrl = finalUrl;
+    m_currentTitle = L"PDF";
+    m_urlSyncing = true;
+    UrlBox->Text = url;
+    m_urlSyncing = false;
+    TitleText->Text = L"PDF";
+    UpdateLockIcon();
+    UpdateNavButtons();
+    AddHistory(m_currentUrl, m_currentTitle);
+
+    m_pdfViewer = ref new Grid();
+    m_pdfViewer->Background = ref new SolidColorBrush(Colors::White);
+    auto toolbarRow = ref new RowDefinition();
+    toolbarRow->Height = GridLength(0, GridUnitType::Auto);
+    m_pdfViewer->RowDefinitions->Append(toolbarRow);
+    auto pageRow = ref new RowDefinition();
+    pageRow->Height = GridLength(1, GridUnitType::Star);
+    m_pdfViewer->RowDefinitions->Append(pageRow);
+
+    auto toolbar = ref new StackPanel();
+    toolbar->Orientation = Orientation::Horizontal;
+    m_pdfPrevious = ref new Button();
+    m_pdfPrevious->Content = L8(L"上一页", L"Previous");
+    m_pdfPrevious->IsEnabled = false;
+    m_pdfNext = ref new Button();
+    m_pdfNext->Content = L8(L"下一页", L"Next");
+    m_pdfNext->IsEnabled = false;
+    m_pdfStatus = ref new TextBlock();
+    m_pdfStatus->Foreground = ref new SolidColorBrush(Colors::Black);
+    m_pdfStatus->VerticalAlignment = VerticalAlignment::Center;
+    m_pdfStatus->Text = L8(L"正在打开 PDF…", L"Opening PDF…");
+    toolbar->Children->Append(m_pdfPrevious);
+    toolbar->Children->Append(m_pdfNext);
+    toolbar->Children->Append(m_pdfStatus);
+    m_pdfViewer->Children->Append(toolbar);
+
+    m_pdfImage = ref new Image();
+    m_pdfImage->Stretch = Stretch::Uniform;
+    m_pdfImage->Width = (std::max)(1.0, ContentArea->ActualWidth);
+    m_pdfViewer->SizeChanged += ref new SizeChangedEventHandler([this](Platform::Object^, SizeChangedEventArgs^ args) {
+        if (m_pdfImage) m_pdfImage->Width = (std::max)(1.0, static_cast<double>(args->NewSize.Width));
+    });
+    m_pdfScroll = ref new ScrollViewer();
+    m_pdfScroll->ZoomMode = ZoomMode::Enabled;
+    m_pdfScroll->HorizontalScrollMode = ScrollMode::Auto;
+    m_pdfScroll->Content = m_pdfImage;
+    Grid::SetRow(m_pdfScroll, 1);
+    m_pdfViewer->Children->Append(m_pdfScroll);
+
+    m_pdfPrevious->Click += ref new RoutedEventHandler([this](Platform::Object^, RoutedEventArgs^) {
+        if (m_pdfIndex > 0) RenderPdfPage(m_pdfIndex - 1);
+    });
+    m_pdfNext->Click += ref new RoutedEventHandler([this](Platform::Object^, RoutedEventArgs^) {
+        RenderPdfPage(m_pdfIndex + 1);
+    });
+    ContentArea->Children->Append(m_pdfViewer);
+}
+
+void MainPage::ClosePdf()
+{
+    if (!m_pdfViewer) return;
+    ++m_pdfGeneration;
+    unsigned index = 0;
+    if (ContentArea->Children->IndexOf(m_pdfViewer, &index))
+        ContentArea->Children->RemoveAt(index);
+    m_pdfViewer = nullptr;
+    m_pdfScroll = nullptr;
+    m_pdfImage = nullptr;
+    m_pdfStatus = nullptr;
+    m_pdfPrevious = nullptr;
+    m_pdfNext = nullptr;
+    m_pdfDocument = nullptr;
+    m_pdfIndex = 0;
+    if (!m_pdfPath.empty()) {
+        DeleteFileW(m_pdfPath.c_str());
+        m_pdfPath.clear();
+    }
+}
+
+void MainPage::LoadPdfFile(const std::wstring& path, unsigned long long generation)
+{
+    m_pdfPath = path;
+    using namespace concurrency;
+    using namespace Windows::Storage;
+    using namespace Windows::Data::Pdf;
+    Platform::Agile<MainPage^> self(this);
+    try {
+        auto context = task_continuation_context::use_current();
+        create_task(StorageFile::GetFileFromPathAsync(ref new String(path.c_str())))
+            .then([](StorageFile^ file) { return PdfDocument::LoadFromFileAsync(file); }, context)
+            .then([self, generation](task<PdfDocument^> result) {
+                MainPage^ page = self.Get();
+                if (!page || generation != page->m_pdfGeneration) return;
+                try {
+                    page->m_pdfDocument = result.get();
+                    if (page->m_pdfDocument && page->m_pdfDocument->PageCount)
+                        page->RenderPdfPage(0);
+                    else
+                        page->m_pdfStatus->Text = L8(L"PDF 没有可显示的页面", L"No pages to display");
+                } catch (...) {
+                    page->m_pdfStatus->Text = L8(L"无法打开 PDF", L"Could not open PDF");
+                }
+            }, context);
+    } catch (...) {
+        m_pdfStatus->Text = L8(L"无法打开 PDF", L"Could not open PDF");
+    }
+}
+
+void MainPage::RenderPdfPage(unsigned index)
+{
+    if (!m_pdfDocument || index >= m_pdfDocument->PageCount) return;
+    using namespace concurrency;
+    using namespace Windows::Data::Pdf;
+    using namespace Windows::Storage::Streams;
+    m_pdfIndex = index;
+    m_pdfPrevious->IsEnabled = false;
+    m_pdfNext->IsEnabled = false;
+    m_pdfStatus->Text = L8(L"正在渲染…", L"Rendering…");
+    const auto generation = m_pdfGeneration;
+    Platform::Agile<MainPage^> self(this);
+    const auto finished = [self, generation, index](bool ok, BitmapImage^ bitmap) {
+        MainPage^ page = self.Get();
+        if (!page || generation != page->m_pdfGeneration) return;
+        const unsigned total = page->m_pdfDocument->PageCount;
+        if (ok) {
+            page->m_pdfImage->Source = bitmap;
+            page->m_pdfScroll->ChangeView(0.0, 0.0, 1.0f);
+            page->m_pdfStatus->Text = ref new String((std::to_wstring(index + 1) + L" / " + std::to_wstring(total)).c_str());
+        } else {
+            page->m_pdfStatus->Text = L8(L"无法显示该页", L"Could not render page");
+        }
+        page->m_pdfPrevious->IsEnabled = index > 0;
+        page->m_pdfNext->IsEnabled = index + 1 < total;
+    };
+    try {
+        auto pdfPage = m_pdfDocument->GetPage(index);
+        auto options = ref new PdfPageRenderOptions();
+        const auto size = pdfPage->Size;
+        const double fitHeight = size.Height > 0 ? 2048.0 * size.Width / size.Height : 0;
+        if (fitHeight < 1) {
+            finished(false, nullptr);
+            return;
+        }
+        options->DestinationWidth = static_cast<unsigned>((std::max)(1.0, (std::min)(fitHeight, static_cast<double>((std::min)(1440, kW)))));
+        auto stream = ref new InMemoryRandomAccessStream();
+        auto bitmap = ref new BitmapImage();
+        auto context = task_continuation_context::use_current();
+        create_task(pdfPage->RenderToStreamAsync(stream, options))
+            .then([pdfPage, stream, bitmap](task<void> result) {
+                result.get();
+                stream->Seek(0);
+                return bitmap->SetSourceAsync(stream);
+            }, context)
+            .then([bitmap, finished](task<void> result) {
+                try {
+                    result.get();
+                    finished(true, bitmap);
+                } catch (...) {
+                    finished(false, nullptr);
+                }
+            }, context);
+    } catch (...) {
+        finished(false, nullptr);
+    }
 }
 
 // ============================================================================
@@ -7469,6 +7761,17 @@ void MainPage::OnEngineUIRequest(int kind, unsigned long long id, const std::str
         ShowDateTimeChooser(id, payload);   // Apotheosis (0.2.5.16): <input type=date/time>
     else if (kind == 8)
         OpenUrlInNewTab(payload);
+    else if (kind == 9 || kind == 10) {
+        const auto separator = payload.find('\n');
+        if (separator == std::string::npos) return;
+        const auto url = Utf8ToWide(payload.substr(0, separator));
+        if (url.empty()) return;
+        const auto name = Utf8ToWide(payload.substr(separator + 1));
+        auto winUrl = ref new String(url.c_str());
+        if (kind == 10)
+            ShowPdf(winUrl);
+        StartDownload(winUrl, name, kind == 10);
+    }
 }
 
 // window.open() / <a target="_blank">(引擎侧 UI 请求 kind 8)。0.2.0 起不再被无声丢弃。

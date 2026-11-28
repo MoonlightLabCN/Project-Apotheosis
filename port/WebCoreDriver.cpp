@@ -187,6 +187,7 @@ unsigned wkWinUWPTexmapVisibleHoles();
 #include <WebCore/LocalFrame.h>          // WebCore::LocalFrame
 #include <WebCore/LocalFrameInlines.h>   // inline LocalFrame::document()/protectedDocument()
 #include <WebCore/HitTestResult.h>
+#include <wtf/text/TextBreakIterator.h>
 #include <WebCore/LocalFrameView.h>      // WebCore::LocalFrameView
 #include <WebCore/DocumentView.h>        // inline LocalFrame::view()/protectedView()
 #include <WebCore/FrameLoader.h>         // FrameLoader::activeDocumentLoader
@@ -2767,7 +2768,8 @@ static void loadTimerThrottleSet(WebCore::Page* page, bool on)
 //  pageForRendering: 非空则每 tick 调 isolatedUpdateRendering 驱动 rAF/IntersectionObserver(懒加载/SPA 必需)。
 static void pumpLoop(WebCore::LocalFrame& frame, const bool* mainDone, bool allowEarlyStopWithoutNav,
                      int settleCapTicks, double watchdogSeconds, WebCore::Page* pageForRendering,
-                     WebCoreLoadCancellationCheck shouldCancel = nullptr, void* cancellationContext = nullptr)
+                     WebCoreLoadCancellationCheck shouldCancel = nullptr, void* cancellationContext = nullptr,
+                     const WebCorePort::LoadingFrameLoaderClient* resourceTransfer = nullptr)
 {
     using namespace WebCore;
     // Apotheosis (M4 load): the ms_offpump split is accounted only while a
@@ -2808,7 +2810,11 @@ static void pumpLoop(WebCore::LocalFrame& frame, const bool* mainDone, bool allo
     bool timerThrottleArmed = false;   // Apotheosis (M4 load C2.9): see loadTimerThrottleSet()
     RefPtr<LocalFrame> frameRef = &frame;
     RunLoop::Timer settle(Ref { RunLoop::currentSingleton() }, "WebCorePort.pump.settle"_s,
-        WTF::Function<void()> { [&stopLoop, &settleTicks, &quietTicks, &navDoneAt, &domReadyAt, &lastTickStart, &cbTotalAtLastTick, &timerThrottleArmed, frameRef, mainDone, allowEarlyStopWithoutNav, settleCapTicks, pageForRendering, shouldCancel, cancellationContext] {
+        WTF::Function<void()> { [&stopLoop, &settleTicks, &quietTicks, &navDoneAt, &domReadyAt, &lastTickStart, &cbTotalAtLastTick, &timerThrottleArmed, frameRef, mainDone, allowEarlyStopWithoutNav, settleCapTicks, pageForRendering, shouldCancel, cancellationContext, resourceTransfer] {
+            if (resourceTransfer && resourceTransfer->responseHandedOff()) {
+                stopLoop("content-handoff");
+                return;
+            }
             if (shouldCancel && shouldCancel(cancellationContext)) {
                 stopLoop("cancelled");
                 return;
@@ -4097,11 +4103,13 @@ static int buildSession(const char* url, int w, int h, uint8_t* outRGBA,
     {
         PerfPhase perfSettle(&g_perfCur.settle);   // M4: network + settle wall time (tick count → `frames`)
         pumpLoop(*localMainFrame, &g_session->load.mainDone, /*allowEarlyStopWithoutNav*/ false,
-                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, /*pageForRendering*/ page.ptr(), shouldCancel, cancellationContext);
+                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, page.ptr(), shouldCancel, cancellationContext, g_session->client);
     }
     if (shouldCancel && shouldCancel(cancellationContext))
         return kErrLoadCancelled;
     perfMarkNavSettled();   // Apotheosis (M4 load timeline): t_settle
+    if (g_session->client && g_session->client->responseHandedOff())
+        return WEBCORE_LOAD_HANDLED;
 
     // Apotheosis (M3): "no load event" is not "nothing loaded". An ImageDocument (main
     // frame navigated to an image URL) and, occasionally, an HTML page hit by the
@@ -4799,19 +4807,34 @@ int WebCoreDownload(const char* url, const char* outPath)
         return -1;
     // 先写到 .part 临时文件,成功才改名到目标;失败则删除 .part。避免:① 传输中途失败残留半截
     // 文件;② "wb" 直接截断会在新下载失败时毁掉同名旧文件。
-    std::string partPath = std::string(outPath) + ".part";
+    const int width = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, outPath, -1, nullptr, 0);
+    if (width <= 1)
+        return -2;
+    std::wstring destination(static_cast<size_t>(width), L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, outPath, -1, destination.data(), width))
+        return -2;
+    destination.pop_back();
+    const std::wstring partPath = destination + L".part";
+    const bool replaceExisting = GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES;
     FILE* fp = nullptr;
-    if (fopen_s(&fp, partPath.c_str(), "wb") != 0 || !fp)
+    if (_wfopen_s(&fp, partPath.c_str(), L"wbx") != 0 || !fp)
         return -2;
     CURL* h = curl_easy_init();
     if (!h) {
         std::fclose(fp);
-        std::remove(partPath.c_str());
+        _wremove(partPath.c_str());
         return -3;
     }
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 10L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, webcoreDownloadWrite);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
@@ -4854,7 +4877,7 @@ int WebCoreDownload(const char* url, const char* outPath)
     long code = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(h);
-    std::fclose(fp);
+    const bool closed = std::fclose(fp) == 0;
 
     // Set-Cookie 写回共享 jar。CookieJarDB::canAcceptCookie 仍会做域校验(现在有真 PSL 了),
     // 所以某一跳的 URL 记岔了最多是这条 cookie 被拒,不会写进错误的域。
@@ -4868,17 +4891,20 @@ int WebCoreDownload(const char* url, const char* outPath)
         }
     }
     if (rc != CURLE_OK) {
-        std::remove(partPath.c_str());
+        _wremove(partPath.c_str());
         return -100 - static_cast<int>(rc);
     }
-    if (code < 200 || code >= 400) {   // HTTP 错误:不留文件
-        std::remove(partPath.c_str());
+    if (!closed) {
+        _wremove(partPath.c_str());
+        return -4;
+    }
+    if (code < 200 || code >= 300) {   // HTTP 错误:不留文件
+        _wremove(partPath.c_str());
         return static_cast<int>(code);
     }
-    // 成功:.part → 目标(覆盖旧的)。rename 在目标已存在时可能失败,先删目标。
-    std::remove(outPath);
-    if (std::rename(partPath.c_str(), outPath) != 0) {
-        std::remove(partPath.c_str());
+    // Publish the completed file without deleting any previous destination on failure.
+    if (!MoveFileExW(partPath.c_str(), destination.c_str(), replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0)) {
+        _wremove(partPath.c_str());
         return -4;
     }
     return static_cast<int>(code);
@@ -5278,8 +5304,8 @@ int WebCoreSessionLoadInterruptible(const char* url, int w, int h, uint8_t* outR
         int r = buildSession(url, w, h, outRGBA, shouldCancel, cancellationContext);
         if (shouldCancel && shouldCancel(cancellationContext))
             r = kErrLoadCancelled;
-        if (r != kOK)
-            teardownSession();   // 失败不留半截会话
+        if (r != kOK && r != WEBCORE_LOAD_HANDLED)
+            teardownSession();   // Keep a transfer request queued until the shell drains it.
         return r;
     };
 
@@ -5296,7 +5322,7 @@ int WebCoreSessionLoadInterruptible(const char* url, int w, int h, uint8_t* outR
     // watchdog) is a link that is answering too slowly for a second helping to help.
     const MonotonicTime attemptStart = MonotonicTime::now();
     int rc = attemptLoad();
-    if (rc != kOK && rc != kErrLoadCancelled && g_mainFailCode && isRetriableTransportError(g_mainFailCode)
+    if (rc < 0 && rc != kErrLoadCancelled && g_mainFailCode && isRetriableTransportError(g_mainFailCode)
         && (MonotonicTime::now() - attemptStart).seconds() < kNetRetryMaxFirstAttemptSeconds) {
         writeNetRetryStage(g_mainFailHost, g_mainFailCode, 1);
         rc = attemptLoad();
@@ -5594,12 +5620,14 @@ static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA,
         PerfPhase perfSettle(&g_perfCur.settle);   // M4
         pumpLoop(*lf, &g_session->load.mainDone, /*allowEarlyStopWithoutNav*/ true,
                  /*settleCapTicks*/ 160, /*watchdog*/ 30.0, g_session->page.get(),
-                 shouldCancel, cancellationContext);
+                 shouldCancel, cancellationContext, g_session->client);
     }
     if (shouldCancel && shouldCancel(cancellationContext)) {
         teardownSession();
         return kErrLoadCancelled;
     }
+    if (g_session->client && g_session->client->responseHandedOff())
+        return WEBCORE_LOAD_HANDLED;
 
     // 导航会重建 view/frame,重新校验 + 重取。
     lf = g_session->page->localMainFrame();
@@ -7616,8 +7644,13 @@ int WebCoreFocusedInputKind(void)
 // 向聚焦的可编辑元素插入文本,pump 让 JS 反应,重绘。返回 0 成功。
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
 {
+    return WebCoreReplaceImeSuffix("", utf8, outRGBA);
+}
+
+int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA)
+{
     using namespace WebCore;
-    if (!utf8 || !outRGBA)
+    if (!oldUtf8 || !newUtf8 || !outRGBA)
         return kErrBadArgs;
     if (!g_session || !g_session->mainFrame)
         return kErrNoSession;
@@ -7627,7 +7660,10 @@ int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
     PumpGuard guard;
     RefPtr<LocalFrame> lf = g_session->mainFrame;
     RefPtr<Document> doc = lf->document();
-    String text = String::fromUTF8(utf8);
+    String oldSuffix = String::fromUTF8(oldUtf8);
+    String text = String::fromUTF8(newUtf8);
+    if (oldSuffix.isNull() || text.isNull())
+        return kErrBadArgs;
 
     // ★ "字进了 DOM 却 value 恒空"根因(真机 imedebug 实证:fe=input canEditAfter=1 inserted=1 但 valueLen 恒=0):
     //   App Container/headless 下 editor().canEdit() 虽真,FrameSelection 却不在该 input 的内嵌编辑器里 →
@@ -7643,23 +7679,36 @@ int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
     if (fe && is<HTMLInputElement>(*fe) && downcast<HTMLInputElement>(*fe).isTextField()) {
         feTag = "input"; pathTag = "direct";
         auto& input = downcast<HTMLInputElement>(*fe);
-        String cur = input.value();                                   // ValueOrReference<String> → const String&
-        (void)input.setValue(makeString(cur, text), DispatchNoEvent); // 末尾追加(默认 SetSelectionToEnd 置光标)
+        String cur = input.value();
+        if (!oldSuffix.isEmpty() && !cur.endsWith(oldSuffix))
+            return kErrEditingRefused;
+        (void)input.setValue(makeString(cur.left(cur.length() - oldSuffix.length()), text), DispatchNoEvent);
         input.dispatchInputEvent();
         inserted = 1;
     } else if (fe && is<HTMLTextAreaElement>(*fe)) {
         feTag = "textarea"; pathTag = "direct";
         auto& ta = downcast<HTMLTextAreaElement>(*fe);
         String cur = ta.value();
-        (void)ta.setValue(makeString(cur, text), DispatchNoEvent);
+        if (!oldSuffix.isEmpty() && !cur.endsWith(oldSuffix))
+            return kErrEditingRefused;
+        (void)ta.setValue(makeString(cur.left(cur.length() - oldSuffix.length()), text), DispatchNoEvent);
         ta.dispatchInputEvent();
         inserted = 1;
     } else {
         feTag = fe ? "other" : "none"; pathTag = "editor";   // contenteditable / 自定义编辑器
         if (lf->editor().canEdit()) {
-            lf->editor().insertTextWithoutSendingTextEvent(text, false, nullptr);
+            const unsigned deletions = WTF::numGraphemeClusters(oldSuffix);
+            for (unsigned i = 0; i < deletions; ++i) {
+                if (!lf->editor().command("DeleteBackward"_s).execute())
+                    break;
+            }
+            if (!text.isEmpty())
+                lf->editor().insertTextWithoutSendingTextEvent(text, false, nullptr);
             inserted = 1;
         } else {
+            // No editable target remains for a composition replacement.
+            if (!oldSuffix.isEmpty())
+                return kErrEditingRefused;
             // 兜底:合成键事件(Char 默认动作)。
             OptionSet<PlatformEvent::Modifier> mods;
             MonotonicTime t = MonotonicTime::now();
@@ -7762,7 +7811,9 @@ int WebCoreKeyAction(int action, uint8_t* outRGBA)
     } else {
         return kErrBadArgs;
     }
-    pumpLoop(*lf, &g_session->load.mainDone, true, 160, 30.0, g_session->page.get());
+    pumpLoop(*lf, &g_session->load.mainDone, true, 160, 30.0, g_session->page.get(), nullptr, nullptr, g_session->client);
+    if (g_session->client && g_session->client->responseHandedOff())
+        return WEBCORE_LOAD_HANDLED;
     return finishInteractionPaint(outRGBA);
 }
 

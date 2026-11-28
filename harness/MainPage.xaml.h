@@ -224,7 +224,8 @@ namespace Harness {
 
         // 0.1.9 异步 UI 请求(引擎 → shell)。见 port/PortUIBridge.h。
         // DrainUIRequests 在**引擎线程**跑(每个可能执行页面脚本的 job 末尾调一次),其余三个在 UI 线程。
-        static void DrainUIRequests(Windows::UI::Core::CoreDispatcher^ disp, Platform::Agile<MainPage^> self);
+        static void DrainUIRequests(Windows::UI::Core::CoreDispatcher^ disp, Platform::Agile<MainPage^> self,
+                                    unsigned long long operation = 0);
         void OnEngineUIRequest(int kind, unsigned long long id, const std::string& payload);
         void ShowFileChooser(unsigned long long id, const std::string& payload);   // <input type=file>
         void ShowScriptAlert(const std::string& message);                          // window.alert()
@@ -495,7 +496,7 @@ namespace Harness {
         //   the next tap while UrlBox still has focus).
         void DismissKeyboardForOverlay();
         // kind: 0=插入文本(text),1=回车,2=退格。转发到引擎并重绘。
-        void SendKeyToEngine(int kind, Platform::String^ text);
+        void SendKeyToEngine(int kind, Platform::String^ text, const std::string& oldSuffix = {});
         // GPU 路径1 探针:SwapChainPanel 就绪后启动 ANGLE 三角形探针(验 GPU 管线在 App Container 通)。
         //   GPU 优先启动时改为在此起引擎 GPU(探针会占住同一面板的窗口表面,故那条路径下不跑探针)。
         void OnGpuPanelLoaded(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
@@ -533,7 +534,22 @@ namespace Harness {
         void ShowDrawer(DrawerTab tab);
         void HideDrawer();
         void RebuildDrawerList();
-        void StartDownload(Platform::String^ url);
+        void StartDownload(Platform::String^ url, const std::wstring& suggestedName = {}, bool previewPdf = false);
+        void ShowPdf(Platform::String^ url);
+        void ClosePdf();
+        void LoadPdfFile(const std::wstring& path, unsigned long long generation);
+        void RenderPdfPage(unsigned index);
+        Windows::UI::Xaml::Controls::Grid^ m_pdfViewer;
+        Windows::UI::Xaml::Controls::ScrollViewer^ m_pdfScroll;
+        Windows::UI::Xaml::Controls::Image^ m_pdfImage;
+        Windows::UI::Xaml::Controls::TextBlock^ m_pdfStatus;
+        Windows::UI::Xaml::Controls::Button^ m_pdfPrevious;
+        Windows::UI::Xaml::Controls::Button^ m_pdfNext;
+        Windows::Data::Pdf::PdfDocument^ m_pdfDocument;
+        unsigned m_pdfIndex { 0 };
+        unsigned long long m_pdfGeneration { 0 };
+        std::wstring m_pdfPath;
+        std::vector<std::wstring> m_activeDownloadPaths;
 
         // ---- 数据 + 持久化 ----
         void LoadData();
