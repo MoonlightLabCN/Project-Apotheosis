@@ -42,7 +42,8 @@ def main():
                  and entry["file"].endswith(".cpp"))
     compiler, *original = split_windows_command(entry["command"])
     flags = [flag for flag in original if flag not in ("-c", "--", "/showIncludes", entry["file"])
-             and not flag.startswith(("/Fo", "/Fd"))]
+             and not flag.startswith(("/Fo", "/Fd", "/Yu", "/Yc", "/Fp"))
+             and not (flag.startswith("/FI") and Path(flag[3:]).name == "cmake_pch.hxx")]
     flags = [flag for flag in flags if Path(flag).name != Path(entry["file"]).name]
     if any(flag.startswith("@") for flag in flags):
         raise ValueError("The WebCore compile database contains an unexpanded response file")
