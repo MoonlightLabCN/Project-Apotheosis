@@ -1,5 +1,4 @@
-param([Parameter(Mandatory)][ValidateSet('SQLite','Engine','Driver','Package','Sign')][string]$Mode,
-    [ValidateSet('WebCore','JavaScriptCore')][string]$EngineTarget = 'WebCore')
+param([Parameter(Mandatory)][ValidateSet('SQLite','Engine','Driver','Package','Sign')][string]$Mode)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $ProgressPreference = 'SilentlyContinue'
@@ -89,7 +88,7 @@ add_dependencies(LLIntOffsetsExtractor bmalloc_CopyHeaders)
         '-DUSE_SYSTEM_MALLOC=ON', '-DAPOTHEOSIS_GPU=ON', '-DENABLE_VIDEO=ON'
     )
     cmake @arguments 2>&1 | Tee-Object "$root\configure-winuwp.log"
-    cmake --build $build --target $EngineTarget --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
+    cmake --build $build --target WebCore --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
     return
 }
 
@@ -112,11 +111,34 @@ $package = Get-ChildItem "$root\harness" -Recurse -Filter "$packageName.appx" | 
 if (-not $package) { throw 'MSBuild did not produce the requested AppX' }
 $appx = Join-Path $env:APO_PACKAGE_DIR "$packageName.appx"
 Copy-Item $package.FullName $appx
-$certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject $identity.Publisher -CertStoreLocation Cert:\CurrentUser\My -HashAlgorithm SHA256
 $cerFile = Join-Path $env:APO_PACKAGE_DIR "$packageName.cer"
-Export-Certificate -Cert $certificate -FilePath $cerFile | Out-Null
-Import-Certificate -FilePath $cerFile -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
-& "$sdkTools\signtool.exe" sign /fd SHA256 /sha1 $certificate.Thumbprint /s My $appx
+$pfxFile = Join-Path $env:RUNNER_TEMP 'apotheosis-build-key.pfx'
+$password = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+$key = [System.Security.Cryptography.RSA]::Create(2048)
+try {
+    $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+        [string]$identity.Publisher, $key, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+        [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+    $request.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+        [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature, $true))
+    $purposes = [System.Security.Cryptography.OidCollection]::new()
+    [void]$purposes.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
+    $request.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new(
+        $purposes, $true))
+    $now = [DateTimeOffset]::UtcNow
+    $certificate = $request.CreateSelfSigned($now.AddMinutes(-5), $now.AddYears(1))
+    try {
+        [IO.File]::WriteAllBytes($cerFile, $certificate.Export('Cert'))
+        [IO.File]::WriteAllBytes($pfxFile, $certificate.Export('Pfx', $password))
+    } finally {
+        $certificate.Dispose()
+    }
+    & "$sdkTools\signtool.exe" sign /fd SHA256 /f $pfxFile /p $password $appx
+} finally {
+    $key.Dispose()
+    Remove-Item -LiteralPath $pfxFile -ErrorAction SilentlyContinue
+}
+certutil.exe -f -addstore Root $cerFile
 & "$sdkTools\signtool.exe" verify /pa /v $appx
 & "$sdkTools\makeappx.exe" unpack /p $appx /d "$env:RUNNER_TEMP\apotheosis-unpacked" /o
 [xml]$packed = Get-Content "$env:RUNNER_TEMP\apotheosis-unpacked\AppxManifest.xml" -Raw
