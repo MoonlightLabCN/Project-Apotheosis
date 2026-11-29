@@ -42,7 +42,7 @@ if ($Mode -eq 'Engine') {
     if ($optionsText.Contains('E:/Apotheosis/angle')) {
         $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
     }
-    foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch') {
+    foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch', 'apotheosis-webkit-assertions.patch') {
         $patch = Join-Path $PSScriptRoot $patchName
         $patchApplied = & {
             $PSNativeCommandUseErrorActionPreference = $false

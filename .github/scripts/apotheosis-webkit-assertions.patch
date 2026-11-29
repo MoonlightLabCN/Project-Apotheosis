@@ -1,0 +1,75 @@
+diff --git a/Source/WTF/wtf/Assertions.cpp b/Source/WTF/wtf/Assertions.cpp
+--- a/Source/WTF/wtf/Assertions.cpp
++++ b/Source/WTF/wtf/Assertions.cpp
+@@ -925,56 +925,56 @@
+ 
+ #elif defined(WK_WINUWP)
+ 
+-// Apotheosis: same bodies as upstream below, but with named parameters so the
++// Apotheosis: match the UCPURegister overloads declared in Assertions.h so the
+ // crash.txt hook can record which RELEASE_ASSERT/CRASH_WITH_INFO fired and its
+ // reason/misc payload. This is the branch our target compiles (thumbv7 Windows),
+ // where CRASH() is std::abort() and leaves no WER dump on Windows 10 Mobile.
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason, uint64_t misc1, uint64_t misc2, uint64_t misc3, uint64_t misc4, uint64_t misc5, uint64_t misc6)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason, UCPURegister misc1, UCPURegister misc2, UCPURegister misc3, UCPURegister misc4, UCPURegister misc5, UCPURegister misc6)
+ {
+     const uint64_t values[] = { reason, misc1, misc2, misc3, misc4, misc5, misc6 };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 7, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 7, values);
+     CRASH();
+ }
+ 
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason, uint64_t misc1, uint64_t misc2, uint64_t misc3, uint64_t misc4, uint64_t misc5)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason, UCPURegister misc1, UCPURegister misc2, UCPURegister misc3, UCPURegister misc4, UCPURegister misc5)
+ {
+     const uint64_t values[] = { reason, misc1, misc2, misc3, misc4, misc5 };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 6, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 6, values);
+     CRASH();
+ }
+ 
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason, uint64_t misc1, uint64_t misc2, uint64_t misc3, uint64_t misc4)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason, UCPURegister misc1, UCPURegister misc2, UCPURegister misc3, UCPURegister misc4)
+ {
+     const uint64_t values[] = { reason, misc1, misc2, misc3, misc4 };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 5, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 5, values);
+     CRASH();
+ }
+ 
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason, uint64_t misc1, uint64_t misc2, uint64_t misc3)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason, UCPURegister misc1, UCPURegister misc2, UCPURegister misc3)
+ {
+     const uint64_t values[] = { reason, misc1, misc2, misc3 };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 4, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 4, values);
+     CRASH();
+ }
+ 
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason, uint64_t misc1, uint64_t misc2)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason, UCPURegister misc1, UCPURegister misc2)
+ {
+     const uint64_t values[] = { reason, misc1, misc2 };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 3, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 3, values);
+     CRASH();
+ }
+ 
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason, uint64_t misc1)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason, UCPURegister misc1)
+ {
+     const uint64_t values[] = { reason, misc1 };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 2, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 2, values);
+     CRASH();
+ }
+ 
+-void WTFCrashWithInfoImpl(int line, const char* file, const char* function, int counter, uint64_t reason)
++void WTFCrashWithInfoImpl(int line, const char* file, const char* function, UCPURegister reason)
+ {
+     const uint64_t values[] = { reason };
+-    wkWinUWPFireCrashHookWithInfo(line, file, function, counter, 1, values);
++    wkWinUWPFireCrashHookWithInfo(line, file, function, 0, 1, values);
+     CRASH();
+ }
+ 
