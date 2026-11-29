@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: Apotheosis
+          fetch-depth: 2
           persist-credentials: false
 
       - uses: actions/setup-python@v5
@@ -32,6 +33,7 @@ jobs:
           python-version: '3.12'
 
       - uses: actions/cache/restore@v4
+        id: host-deps
         with:
           path: |
             C:/vcpkg/installed
@@ -40,6 +42,7 @@ jobs:
           key: apotheosis-host-deps-v1-${{ env.APO_VCPKG_COMMIT }}
 
       - name: Restore WebKit build cache
+        id: webkit-cache
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -54,6 +57,7 @@ jobs:
         run: ./.github/scripts/apotheosis-dependencies.ps1
 
       - name: Cache the installed dependencies for build retries
+        if: steps.host-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -94,7 +98,29 @@ jobs:
           list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS platform/graphics/win/WinUWPMediaBridge.h)
           '@ | Add-Content WebKit/Source/WebCore/PlatformWinUWP.cmake
 
+      - name: Compile ARM32 SQLite
+        shell: pwsh
+        working-directory: Apotheosis
+        run: ./.github/scripts/apotheosis-build.ps1 -Mode SQLite
+
+      - name: Check the completed WebKit cache
+        id: engine-cache
+        if: endsWith(steps.webkit-cache.outputs.cache-matched-key, '-46207817070')
+        shell: pwsh
+        working-directory: Apotheosis
+        run: |
+          $files = @('wk-winuwp.patch', 'patches/2026-10-09-winuwp-media-mf.patch',
+              'port/Toolchain-ARM32-UWP-clang.cmake', '.github/scripts/apotheosis-webkit-*.patch')
+          git diff --quiet 284d6d5 HEAD -- @files
+          if ($LASTEXITCODE -ne 0) { exit 0 }
+          foreach ($path in 'compile_commands.json', 'lib/bmalloc.lib', 'lib/WTF.lib',
+              'lib/JavaScriptCore.lib', 'lib/PAL.lib', 'lib/WebCore.lib') {
+            if (-not (Test-Path "build-clang-gpu/$path" -PathType Leaf)) { exit 0 }
+          }
+          'ready=true' >> $env:GITHUB_OUTPUT
+
       - name: Configure and compile WebKit
+        if: steps.engine-cache.outputs.ready != 'true'
         id: engine
         shell: pwsh
         working-directory: Apotheosis
@@ -109,12 +135,25 @@ jobs:
             Apotheosis/build-clang-gpu
           key: apotheosis-webkit-v2-${{ env.APO_WEBKIT_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake') }}-${{ github.run_id }}
 
-      - name: Compile the port and build the signed ARM32 AppX
+      - name: Compile the ARM32 browser driver
+        timeout-minutes: 8
+        shell: pwsh
+        working-directory: Apotheosis
+        run: ./.github/scripts/apotheosis-build.ps1 -Mode Driver
+
+      - name: Link the browser and create its AppX
+        timeout-minutes: 20
+        shell: pwsh
+        working-directory: Apotheosis
+        run: ./.github/scripts/apotheosis-build.ps1 -Mode Package
+
+      - name: Sign and verify the ARM32 AppX
+        timeout-minutes: 8
         shell: pwsh
         working-directory: Apotheosis
         env:
           APO_PACKAGE_DIR: ${{ runner.temp }}/apotheosis-package
-        run: ./.github/scripts/apotheosis-build.ps1 -Mode Package
+        run: ./.github/scripts/apotheosis-build.ps1 -Mode Sign
 
       - name: Upload the complete signed browser
         uses: actions/upload-artifact@v4
