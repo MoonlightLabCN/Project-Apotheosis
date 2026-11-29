@@ -1,0 +1,70 @@
+diff --git a/Source/JavaScriptCore/bytecode/InlineCacheCompiler.cpp b/Source/JavaScriptCore/bytecode/InlineCacheCompiler.cpp
+--- a/Source/JavaScriptCore/bytecode/InlineCacheCompiler.cpp
++++ b/Source/JavaScriptCore/bytecode/InlineCacheCompiler.cpp
+@@ -3541,6 +3541,11 @@
+     case AccessCase::LoadMegamorphicGetter:
+     case AccessCase::IntrinsicGetter: {
+         if (accessCase.m_type == AccessCase::LoadMegamorphicGetter) {
++#if defined(WK_WINUWP) && !USE(JSVALUE64)
++            // Apotheosis: ARM32 uses the generic slow path for megamorphic getters.
++            m_failAndRepatch.append(jit.jump());
++            return;
++#else
+             // Resolve the GetterSetter cell from the getter cache into scratchGPR, then fall through
+             // to the shared getter-call sequence. A cache miss repatches to the generic slow path.
+             ASSERT(!accessCase.viaGlobalProxy());
+@@ -3567,6 +3572,7 @@
+                 ok.link(&jit);
+             } else
+                 m_failAndRepatch.append(slowCases);
++#endif
+         } else {
+             Structure* currStructure = accessCase.structure();
+             if (auto* object = accessCase.tryGetAlternateBase())
+@@ -8402,6 +8408,10 @@
+ MacroAssemblerCodeRef<JITThunkPtrTag> getByIdCustomAccessorHandler(VM&) { return { }; }
+ MacroAssemblerCodeRef<JITThunkPtrTag> getByIdCustomValueHandler(VM&) { return { }; }
+ MacroAssemblerCodeRef<JITThunkPtrTag> getByIdGetterHandler(VM&) { return { }; }
++#if defined(WK_WINUWP)
++// Apotheosis: the ARM32 thunk table keeps this unsupported handler empty.
++MacroAssemblerCodeRef<JITThunkPtrTag> getByIdMegamorphicGetterHandler(VM&) { return { }; }
++#endif
+ MacroAssemblerCodeRef<JITThunkPtrTag> getByIdProxyObjectLoadHandler(VM&) { return { }; }
+ MacroAssemblerCodeRef<JITThunkPtrTag> getByIdModuleNamespaceLoadHandler(VM&) { return { }; }
+ MacroAssemblerCodeRef<JITThunkPtrTag> putByIdReplaceHandler(VM&) { return { }; }
+diff --git a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
+--- a/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
++++ b/Source/JavaScriptCore/jit/ExecutableAllocator.cpp
+@@ -48,6 +48,15 @@
+ #include <wtf/UUID.h>
+ #include <wtf/WorkQueue.h>
+ 
++#if defined(WK_WINUWP)
++// Apotheosis: forward JIT pool diagnostics to the browser driver's crash log.
++static void (*jitPoolDiagnosticSink)(const char*) = nullptr;
++extern "C" void wkWinUWPSetJitPoolDiagSink(void (*sink)(const char*))
++{
++    jitPoolDiagnosticSink = sink;
++}
++#endif
++
+ #if ENABLE(LIBPAS_JIT_HEAP)
+ WTF_ALLOW_UNSAFE_BUFFER_USAGE_BEGIN
+ #include <bmalloc/jit_heap.h>
+@@ -405,6 +414,16 @@
+ 
+     void* addressHint = reinterpret_cast<void*>(Options::jitMemoryReservationAddress());
+     reservation.pageReservation = tryCreatePageReservation(reservation.size, addressHint);
++#if defined(WK_WINUWP)
++    if (jitPoolDiagnosticSink) {
++        char diagnostic[128];
++        if (reservation.pageReservation)
++            snprintf(diagnostic, sizeof(diagnostic), "jitpool: reserved %zuKB at %p", reservation.size / 1024, reservation.pageReservation.base());
++        else
++            snprintf(diagnostic, sizeof(diagnostic), "jitpool: reservation of %zuKB failed", reservation.size / 1024);
++        jitPoolDiagnosticSink(diagnostic);
++    }
++#endif
+     if (addressHint)
+         RELEASE_ASSERT(reservation.pageReservation.base() == addressHint && "Failed to accomodate JSC_jitMemoryReservationAddress");
+ 

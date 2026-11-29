@@ -1,4 +1,5 @@
-param([Parameter(Mandatory)][ValidateSet('SQLite','Engine','Driver','Package','Sign')][string]$Mode)
+param([Parameter(Mandatory)][ValidateSet('SQLite','Engine','Driver','Package','Sign')][string]$Mode,
+    [ValidateSet('WebCore','JavaScriptCore')][string]$EngineTarget = 'WebCore')
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $ProgressPreference = 'SilentlyContinue'
@@ -46,7 +47,7 @@ if ($Mode -eq 'Engine') {
     if ($optionsText.Contains('E:/Apotheosis/angle')) {
         $optionsText.Replace('E:/Apotheosis/angle', (($root -replace '\\','/') + '/angle')) | Set-Content -Encoding utf8 $optionsFile
     }
-    foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch', 'apotheosis-webkit-assertions.patch') {
+    foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch', 'apotheosis-webkit-assertions.patch', 'apotheosis-webkit-jit-link.patch') {
         $patch = Join-Path $PSScriptRoot $patchName
         $patchApplied = & {
             $PSNativeCommandUseErrorActionPreference = $false
@@ -88,7 +89,7 @@ add_dependencies(LLIntOffsetsExtractor bmalloc_CopyHeaders)
         '-DUSE_SYSTEM_MALLOC=ON', '-DAPOTHEOSIS_GPU=ON', '-DENABLE_VIDEO=ON'
     )
     cmake @arguments 2>&1 | Tee-Object "$root\configure-winuwp.log"
-    cmake --build $build --target WebCore --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
+    cmake --build $build --target $EngineTarget --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
     return
 }
 

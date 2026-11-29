@@ -111,7 +111,8 @@ jobs:
         run: |
           $files = @('wk-winuwp.patch', 'patches/2026-10-09-winuwp-media-mf.patch',
               'port/Toolchain-ARM32-UWP-clang.cmake', 'port/clang-cl-arm-shim.h',
-              '.github/scripts/apotheosis-webkit-*.patch')
+              '.github/scripts/apotheosis-webkit-jit.patch',
+              '.github/scripts/apotheosis-webkit-runtime.patch', '.github/scripts/apotheosis-webkit-assertions.patch')
           git diff --quiet 284d6d5 HEAD -- @files
           if ($LASTEXITCODE -ne 0) { exit 0 }
           foreach ($path in 'compile_commands.json', 'lib/bmalloc.lib', 'lib/WTF.lib',
@@ -121,11 +122,12 @@ jobs:
           'ready=true' >> $env:GITHUB_OUTPUT
 
       - name: Configure and compile WebKit
-        if: steps.engine-cache.outputs.ready != 'true'
         id: engine
         shell: pwsh
         working-directory: Apotheosis
-        run: ./.github/scripts/apotheosis-build.ps1 -Mode Engine
+        run: |
+          $engineTarget = if ('${{ steps.engine-cache.outputs.ready }}' -eq 'true') { 'JavaScriptCore' } else { 'WebCore' }
+          ./.github/scripts/apotheosis-build.ps1 -Mode Engine -EngineTarget $engineTarget
 
       - name: Save WebKit progress for retries
         if: always() && steps.engine.outcome != 'skipped' && steps.engine.outcome != ''
