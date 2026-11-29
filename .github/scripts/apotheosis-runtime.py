@@ -103,6 +103,9 @@ def main():
             make_import_library(binary, library, librarian, scratch)
             for alias in ALIASES.get(name, ()):
                 shutil.copy2(library, library_dir / f"{alias}.lib")
+        asset_dir = root / "harness/Assets"
+        for filename in ("public_suffix_list.dat", "MPL-2.0-PublicSuffixList.txt"):
+            (asset_dir / filename).write_bytes(archive.read(filename))
         for filename in archive.namelist():
             if filename.startswith("Assets/fonts/") and not filename.endswith("/"):
                 output = root / "harness/Assets/fonts" / Path(filename).name

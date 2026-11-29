@@ -145,6 +145,11 @@ certutil.exe -f -addstore Root $cerFile
 if ($packed.Package.Identity.ProcessorArchitecture -ne 'arm' -or $packed.Package.Identity.Version -ne $identity.Version) {
     throw 'The built package does not match the requested version and architecture'
 }
+foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt') {
+    if (-not (Test-Path "$env:RUNNER_TEMP\apotheosis-unpacked\$asset" -PathType Leaf)) {
+        throw "Missing packaged asset $asset"
+    }
+}
 $payload = Join-Path $env:RUNNER_TEMP 'apotheosis-unpacked\Harness.exe'
 $pe = [IO.File]::ReadAllBytes($payload)
 $peOffset = [BitConverter]::ToInt32($pe, 0x3c)
