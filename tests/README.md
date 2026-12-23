@@ -21,6 +21,17 @@ python tools/gen-psl-table.py tools/public_suffix_list.dat
 
 (omit the path to download the current list from publicsuffix.org)
 
+## `media/` — host audio startup tests (x64, seconds)
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/media/test_audio_startup_state.cpp -o /tmp/test-audio-startup-state
+/tmp/test-audio-startup-state
+```
+
+Tests the WinRT-independent AudioGraph startup state machine: an output node and a
+successful connection are both required before `Start`, connection failure is retryable,
+and invalid/duplicate transitions cannot start an unconnected graph.
+
 ## `web-platform/` — device browser tests (real device, manual)
 
 ```bash

@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include "MediaAudioStartupState.h"
+
 #include <ppltasks.h>
 #include <atomic>
 
@@ -68,7 +70,7 @@ private:
 
     int m_sampleRate { 0 };
     int m_channels { 0 };
-    bool m_creating { false };
+    MediaAudioStartupState m_startupState;
     bool m_failed { false };
 
     unsigned long long m_quanta { 0 };
