@@ -39,6 +39,19 @@ graph-creation, and output-node-creation stages, plus format changes at each sta
 late graphs are disposed, stale work never starts, and the replacement generation
 can still start normally.
 
+## `uibridge/` — host callback re-entry tests (x64, seconds)
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -pthread -I tests/uibridge/fakes -I port tests/uibridge/test_callback_reentry.cpp port/PortUIBridge.cpp -o /tmp/test-uibridge-callback-reentry
+timeout 15s /tmp/test-uibridge-callback-reentry
+```
+
+Compiles the real `port/PortUIBridge.cpp` against small host fakes. Fake select and
+file clients synchronously re-enter `enqueueAlert()`/`takeNextUIRequest()` from
+`valueChanged`, `chooseFiles`, cancel, stale, overflow, and teardown callbacks. A
+watchdog turns a regression into a deadlock with a failing exit instead of a hung
+CI job. These tests do not measure device event dispatch or UI latency.
+
 ## `web-platform/` — device browser tests (real device, manual)
 
 ```bash

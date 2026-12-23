@@ -41,6 +41,10 @@
  * (answerConfirm/answerPrompt/takeNextUIRequestFromUIThread), documented at its
  * declaration: the engine parks inside those dialogs, so the shell answers from
  * the UI thread - the UI thread never waits on the engine.
+ *
+ * WebCore callbacks that can dispatch DOM events are invoked only after releasing
+ * g_queueMutex. Page JavaScript may synchronously re-enter this bridge from those
+ * events; holding the non-recursive mutex across the callback would self-deadlock.
  */
 
 #pragma once
