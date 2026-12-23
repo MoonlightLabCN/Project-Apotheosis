@@ -45,6 +45,9 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P1.4 transition cleanup | Implemented on stacked branch | `fix/p1-tab-transition-cleanup` (`427c36c`, PR #16) centralizes gesture/overlay/keyboard cleanup, snapshot capture, operation invalidation, watchdog/loading reset, and pending-navigation cancellation; CI run 51405017070 passed, version `0.9.0.6`. |
 | P1.4 tab persistence | Implemented on stacked branch | `fix/p1-tab-persistence` (`d34543d`, PR #18) adds schema-versioned, bounded, atomically replaced `tabs.json` metadata persistence; CI run 51408039717 passed, version `0.9.0.7`. Device suspend/relaunch and corrupt-file tests remain. |
 | P1.1 home search entry | Implemented on stacked branch | `fix/p1-home-search-entry` (`77571fe`, PR #19) adds an offline `about:search` action focusing the native address bar and dark color-scheme CSS; CI run 51408618218 passed, version `0.9.0.8`. |
+| P0 release retry hardening | Implemented on isolated branch | `ci/p0-release-retry` verifies artifact checksums before publish, rejects private signing files, recovers an existing tag with a missing release, rechecks tag SHA, and verifies required release assets. |
+| P0 persistent signing fix | Implemented on release retry branch | Persistent PFX loading now requires a private key and exports the public CER before trust/verification; the ephemeral certificate path also uses the correct `X509Certificates.X509KeyUsageFlags` type observed failing in run 51395509563. |
+| P0 package asset fix | Implemented on release retry branch | Removed the incorrect requirement to package `WebCoreDriver-gpu.dll`; the driver is statically linked into `Harness.exe`, and the full-host size/ARM PE checks remain. Signing/package verification lives in `apotheosis-sign-package.ps1` so the cache-keyed `apotheosis-build.ps1` stays byte-identical and the completed WebKit cache can be reused. |
 
 ## Existing release/version inventory
 
@@ -67,9 +70,9 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - `git diff --check` passed.
 - These checks do not replace the Windows ARM32 build or Lumia runtime tests.
 - Lightweight CI passed for P0 commit `6f65284769e26669c8697e1dc362caeb2b137398`: [run 51395509613](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509613).
-- Full ARM32 CI is running for the same commit: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563).
+- Full ARM32 CI completed WebKit/cache, driver, and AppX stages but failed in Sign for commit `6f652847`: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563). The failure was the wrong `X509KeyUsageFlags` namespace; PR #12 fixes it in the cache-preserving signing script.
 - Downloaded previews can be independently checked with [`tools/verify-preview.py`](../tools/verify-preview.py); see [`PREVIEW-VERIFICATION.md`](PREVIEW-VERIFICATION.md).
-- P0 progress: dependency provisioning/cache save and pinned WebKit source fetch/patch completed; the run is now in the clean WebKit configure/compile stage.
+- P0 progress: dependency provisioning/cache save, pinned WebKit source fetch/patch, clean WebKit compile/cache save, ARM32 driver compile, and AppX creation completed. The next run should restore the saved WebKit cache and exercise the fixed signing/package path.
 - Follow-up lightweight CI hardening: probe workflow now ignores documentation-only pushes, and AppX version checks require a strictly increasing four-part numeric version. Comparison cases were tested locally.
 
 ## Delivery log

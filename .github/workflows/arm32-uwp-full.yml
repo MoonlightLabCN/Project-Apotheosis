@@ -184,7 +184,7 @@ jobs:
           APO_SIGNING_PFX_BASE64: ${{ secrets.APO_SIGNING_PFX_BASE64 }}
           APO_SIGNING_PASSWORD: ${{ secrets.APO_SIGNING_PASSWORD }}
           APO_TIMESTAMP_URL: ${{ secrets.APO_TIMESTAMP_URL }}
-        run: ./.github/scripts/apotheosis-build.ps1 -Mode Sign
+        run: ./.github/scripts/apotheosis-sign-package.ps1 -Mode Sign
 
       - name: Upload the complete signed browser
         uses: actions/upload-artifact@v4
@@ -228,6 +228,11 @@ jobs:
           sha=$(jq -r '.commit' artifact/build-metadata.json)
           signing=$(tr -d '\r\n' < artifact/signing-type.txt)
           test "$sha" = "$GITHUB_SHA"
+          (cd artifact && sha256sum -c SHA256SUMS.txt)
+          if find artifact -type f \( -iname '*.pfx' -o -iname '*password*' \) | grep -q .; then
+            echo 'Refusing to publish private signing material' >&2
+            exit 1
+          fi
           tag="preview-${version}-${GITHUB_RUN_ID}"
           notes=$(mktemp)
           cat > "$notes" <<EOF
@@ -250,23 +255,36 @@ jobs:
           Install/upgrade, cold start, navigation, tabs, long-text IME, network/TLS, GPU/software rendering, media, and background behavior on Lumia 950/950 XL.
           EOF
           repo_url="https://github.com/${GITHUB_REPOSITORY}.git"
+          create_release() {
+            local target_args=()
+            if [ "$#" -gt 0 ]; then target_args=(--target "$1"); fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" "${target_args[@]}" \
+              --title "Apotheosis $version ARM32 preview" --notes-file "$notes" \
+              --prerelease --latest=false artifact/*
+          }
           if git ls-remote --exit-code --tags "$repo_url" "refs/tags/$tag" >/dev/null 2>&1; then
             tag_sha=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
             test "$tag_sha" = "$sha"
-            gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              create_release
+            fi
           else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$sha" \
-              --title "Apotheosis $version ARM32 preview" --notes-file "$notes" \
-              --prerelease --latest=false artifact/*
+            create_release "$sha"
           fi
+          tag_sha=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
+          test "$tag_sha" = "$sha"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
             --json tagName,isPrerelease,assets,url > release.json
           jq -e --arg version "$version" \
-            '.isPrerelease == true and (.assets | any(.name == ("Harness_" + $version + "_ARM.appx")))' \
+            '.isPrerelease == true and
+             ([.assets[].name] | index("Harness_\($version)_ARM.appx") != null) and
+             ([.assets[].name] | index("Harness_\($version)_ARM.cer") != null) and
+             ([.assets[].name] | index("SHA256SUMS.txt") != null) and
+             ([.assets[].name] | index("Microsoft.VCLibs.arm.14.00.appx") != null)' \
             release.json >/dev/null
           latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
           test "$latest_tag" != "$tag"
-          mkdir verified
+          mkdir -p verified
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir verified
           (cd verified && sha256sum -c SHA256SUMS.txt)
           echo "Verified preview release: $(jq -r '.url' release.json)"
