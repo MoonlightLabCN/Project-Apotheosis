@@ -50,6 +50,8 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - Workflow YAML parsed successfully.
 - `git diff --check` passed.
 - These checks do not replace the Windows ARM32 build or Lumia runtime tests.
+- Lightweight CI passed for P0 commit `6f65284769e26669c8697e1dc362caeb2b137398`: [run 51395509613](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509613).
+- Full ARM32 CI is running for the same commit: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563).
 
 ## Delivery log
 
