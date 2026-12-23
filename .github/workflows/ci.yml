@@ -155,6 +155,14 @@ jobs:
           if ($fail) { exit 1 }
           Write-Host "all $($files.Count) tracked .ps1 parse OK"
 
+  ime-fixture:
+    name: IME fixture 隐私与离线约束 / IME fixture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synthetic-data and offline constraints
+        run: python3 tests/ime/check_fixture.py
+
   docs:
     name: 文档与模板 / Docs & templates
     runs-on: ubuntu-latest
