@@ -40,6 +40,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | Isolated PR #11 | Merged into dev branch | `test/p2-ime-fixture` (`96ee54c`) added the offline privacy-safe IME fixture and CI constraint check; CI run 51399103247 passed and the branch fast-forwarded dev to `575e606`. |
 | P2.0 runtime provenance | Implemented on isolated branch | `fix/p2-network-provenance` records source AppX and network DLL hashes/imports/`nghttp2` presence, packages the JSON, and adds a CI constraint check. |
 | P2.4 range ABI | Implemented on stacked branch | `fix/p2-ime-range-editing` (`3310090`, PR #14) adds synchronized selection/range editing APIs for input/textarea and passed CI run 51403565564. Harness routing, contenteditable mapping, and build/device validation remain. |
+| P1.4 stable tab IDs | Implemented on stacked branch | `fix/p1-tab-stable-ids` (`16cdb43`, PR #15) keys async snapshots and switcher callbacks by immutable tab id; version `0.9.0.5`. Transition cleanup, persistence/caps, and no-reload sessions remain. |
 
 ## Existing release/version inventory
 
