@@ -113,8 +113,12 @@ jobs:
           $oldVer = Get-Ver "${{ steps.base.outputs.base }}"
           $newVer = Get-Ver 'HEAD'
           Write-Host "harness/port changed -> manifest version must move: '$oldVer' -> '$newVer'"
-          if ((-not $oldVer) -or (-not $newVer) -or ($oldVer -eq $newVer)) {
-            Write-Host "::error file=$manifest::改了 harness/ 或 port/ 但版本号没升——同版重装是静默 no-op，设备会继续跑旧二进制"
+          if ($oldVer -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $newVer -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            Write-Host "::error file=$manifest::AppX 版本必须是四段数字"
+            exit 1
+          }
+          if ([version]$newVer -le [version]$oldVer) {
+            Write-Host "::error file=$manifest::改了 harness/ 或 port/ 但版本号没有严格递增——同版重装是静默 no-op，设备会继续跑旧二进制"
             exit 1
           }
           Write-Host "version bump OK"
