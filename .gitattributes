@@ -2,3 +2,7 @@
 # LF, whatever core.autocrlf says. Everything else keeps the repository's
 # existing behaviour.
 wk-winuwp.patch -text
+
+# Unified diffs legitimately contain a single space on blank context lines.
+# Do not treat those required bytes as source-code trailing whitespace.
+*.patch whitespace=-blank-at-eol,-blank-at-eof
