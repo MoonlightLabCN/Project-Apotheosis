@@ -20,6 +20,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - Current manifest version after integration was `0.8.0.8`; P0 bumps it to `0.9.0.1`, above the observed `0.9.0.0` UX backup.
 
 ## Task ledger
+| P0 release retry hardening | Implemented on isolated branch | `ci/p0-release-retry` verifies artifact checksums before publish, rejects private signing files, recovers an existing tag with a missing release, rechecks tag SHA, and verifies required release assets. |
 
 | ID | Status | Evidence / next action |
 |---|---|---|
