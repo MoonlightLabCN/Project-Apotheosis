@@ -26,7 +26,7 @@ class PreviewVerificationTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def write_fixture(self, architecture="arm"):
+    def write_fixture(self, architecture="arm", signing="test"):
         manifest = (
             '<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10">'
             f'<Identity Version="{VERSION}" Publisher="{PUBLISHER}" '
@@ -41,7 +41,7 @@ class PreviewVerificationTests(unittest.TestCase):
         (self.directory / "build-metadata.json").write_text(
             json.dumps({"version": VERSION, "commit": COMMIT})
         )
-        (self.directory / "signing-type.txt").write_text("test\n")
+        (self.directory / "signing-type.txt").write_text(signing + "\n")
         (self.directory / "INSTALL.txt").write_text("synthetic install notes\n")
         (self.directory / "cacert.pem").write_text("synthetic public CA bundle\n")
         self.write_checksums()
@@ -58,6 +58,14 @@ class PreviewVerificationTests(unittest.TestCase):
         MODULE.verify_preview(self.directory, VERSION, COMMIT, PUBLISHER)
 
     def test_valid_preview(self):
+        self.verify()
+
+    def test_pipeline_test_signed_label(self):
+        self.write_fixture(signing="test-signed")
+        self.verify()
+
+    def test_persistent_signing_label(self):
+        self.write_fixture(signing="persistent")
         self.verify()
 
     def test_checksum_mismatch(self):

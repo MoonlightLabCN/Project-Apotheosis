@@ -27,6 +27,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P0 branch | Implemented | `dev/apotheosis-mobilecore-preview` exists and tracks the same-named remote branch. |
 | P0 CI/CD | Implemented, pending CI | Full workflow now targets the dev branch, supports dispatch, uses content-addressed complete caches, verifies patched sources, supports persistent/test signing, deepens package checks, and publishes immutable prereleases. |
 | P0 preview verifier | Implemented on isolated branch | `tools/verify-preview` independently checks downloaded preview checksums, ARM AppX identity/version/publisher, certificate hash, build metadata, signing type, and absence of private signing files. Unit tests cover valid, tampered, wrong-architecture, and PFX cases. |
+| P0 preview signing label | Implemented on isolated branch | `fix/p0-preview-signing-type` accepts the pipeline's `test-signed` label alongside `test` and `persistent`, with regression tests for both pipeline labels. |
 | P0 docs | In progress | SPEC copied; this status file added. |
 | P0 baseline preview | Pending | Must build the exact hardened development SHA, verify signature/package/assets, and publish a prerelease. |
 | P1-P6 | Pending | Execute incrementally after P0 baseline delivery. |
