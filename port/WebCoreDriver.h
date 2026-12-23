@@ -490,6 +490,16 @@ int WebCoreFocusedEditable();                         // 1 if an editable elemen
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA);   // insert text into focused editable
 // Replace the old IME suffix with the new suffix in one edit/render pass.
 int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA);
+typedef struct WebCoreImeEditingState {
+    int inputKind;
+    unsigned valueLength;
+    unsigned selectionStart;
+    unsigned selectionEnd;
+} WebCoreImeEditingState;
+// Read the focused input/textarea selection using UTF-16 offsets.
+int WebCoreGetImeEditingState(WebCoreImeEditingState* out);
+// Replace a focused input/textarea range through WebCore's editing command path.
+int WebCoreReplaceImeRange(unsigned start, unsigned deleteLength, const char* utf8, uint8_t* outRGBA);
 int WebCoreKeyAction(int action, uint8_t* outRGBA);   // 0=Backspace, 1=Enter
 int WebCoreKeyActionInterruptible(int action, uint8_t* outRGBA,
                                   WebCoreLoadCancellationCheck shouldCancel, void* context);

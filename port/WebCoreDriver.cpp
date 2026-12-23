@@ -7774,6 +7774,83 @@ int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* o
     return finishInteractionPaint(outRGBA);
 }
 
+int WebCoreGetImeEditingState(WebCoreImeEditingState* out)
+{
+    using namespace WebCore;
+    if (!out)
+        return kErrBadArgs;
+    *out = {};
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    RefPtr<Document> doc = g_session->mainFrame->document();
+    RefPtr<Element> fe = doc ? doc->focusedElement() : nullptr;
+    if (fe && is<HTMLInputElement>(*fe) && downcast<HTMLInputElement>(*fe).isTextField()) {
+        auto& input = downcast<HTMLInputElement>(*fe);
+        out->inputKind = WebCoreFocusedInputKind();
+        out->valueLength = input.value()->length();
+        out->selectionStart = input.selectionStart();
+        out->selectionEnd = input.selectionEnd();
+        return kOK;
+    }
+    if (fe && is<HTMLTextAreaElement>(*fe)) {
+        auto& textarea = downcast<HTMLTextAreaElement>(*fe);
+        out->inputKind = WebCoreFocusedInputKind();
+        out->valueLength = textarea.value()->length();
+        out->selectionStart = textarea.selectionStart();
+        out->selectionEnd = textarea.selectionEnd();
+        return kOK;
+    }
+    return kErrEditingRefused;
+}
+
+int WebCoreReplaceImeRange(unsigned start, unsigned deleteLength, const char* utf8, uint8_t* outRGBA)
+{
+    using namespace WebCore;
+    if (!utf8 || !outRGBA)
+        return kErrBadArgs;
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    String text = String::fromUTF8(utf8);
+    if (text.isNull())
+        return kErrBadArgs;
+
+    g_inPump = true;
+    PumpGuard guard;
+    RefPtr<LocalFrame> lf = g_session->mainFrame;
+    RefPtr<Document> doc = lf->document();
+    RefPtr<Element> fe = doc ? doc->focusedElement() : nullptr;
+    bool applied = false;
+    if (fe && is<HTMLInputElement>(*fe) && downcast<HTMLInputElement>(*fe).isTextField()) {
+        auto& input = downcast<HTMLInputElement>(*fe);
+        unsigned length = input.value()->length();
+        if (start > length || deleteLength > length - start)
+            return kErrEditingRefused;
+        input.setSelectionRange(start, start + deleteLength);
+        applied = lf->editor().command("insertText"_s).execute(text);
+    } else if (fe && is<HTMLTextAreaElement>(*fe)) {
+        auto& textarea = downcast<HTMLTextAreaElement>(*fe);
+        unsigned length = textarea.value()->length();
+        if (start > length || deleteLength > length - start)
+            return kErrEditingRefused;
+        textarea.setSelectionRange(start, start + deleteLength);
+        applied = lf->editor().command("insertText"_s).execute(text);
+    } else {
+        return kErrEditingRefused;
+    }
+    if (!applied)
+        return kErrEditingRefused;
+
+    g_imeDiag = "path=range start=" + std::to_string(start)
+              + " deleteLength=" + std::to_string(deleteLength)
+              + " insertLength=" + std::to_string(text.length());
+    pumpQuick(*lf, g_session->page.get());
+    return finishInteractionPaint(outRGBA);
+}
+
 // 诊断:最近一次 WebCoreTypeText 的可编辑/聚焦/插入状态(排查"打字不进框")。
 int WebCoreEditDebug(char* out, int cap)
 {
