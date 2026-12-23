@@ -2469,7 +2469,7 @@ void MainPage::LoadTabs()
                 if (size > 0 && size <= static_cast<std::streamsize>(kMaxTabsFileBytes)) {
                     input.seekg(0);
                     std::string payload(static_cast<size_t>(size), '\0');
-                    input.read(payload.data(), size);
+                    input.read(&payload[0], size);
                     auto root = JsonObject::Parse(ref new String(Utf8ToWide(payload).c_str()));
                     if (root->GetNamedNumber("schema") == 1) {
                         auto tabs = root->GetNamedArray("tabs");
@@ -2484,7 +2484,7 @@ void MainPage::LoadTabs()
                                 tab.currentUrl = ClampPersistedTabText(std::wstring(item->GetNamedString("url")->Data()), kMaxPersistedUrlLength);
                                 if (tab.currentUrl.empty()) continue;
                                 tab.currentTitle = ClampPersistedTabText(std::wstring(item->GetNamedString("title")->Data()), kMaxPersistedTitleLength);
-                                if (item->HasNamedValue("nav")) {
+                                if (item->HasKey("nav")) {
                                     auto nav = item->GetNamedArray("nav");
                                     const unsigned int navCount = nav->Size < kMaxPersistedNavEntries ? nav->Size : static_cast<unsigned int>(kMaxPersistedNavEntries);
                                     for (unsigned int n = 0; n < navCount; ++n)

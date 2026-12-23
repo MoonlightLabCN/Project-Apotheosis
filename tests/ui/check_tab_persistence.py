@@ -17,6 +17,8 @@ for needle in (
     "kMaxTabsFileBytes = 96 * 1024",
     "MoveFileExW(tempPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING)",
     "JsonObject::Parse",
+    "input.read(&payload[0], size)",
+    'item->HasKey("nav")',
     "LoadTabs();",
 ):
     if needle not in source:
