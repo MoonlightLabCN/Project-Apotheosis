@@ -155,6 +155,14 @@ jobs:
           if ($fail) { exit 1 }
           Write-Host "all $($files.Count) tracked .ps1 parse OK"
 
+  ime-range:
+    name: IME range ABI / IME range editing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synchronized range-editing ABI
+        run: python3 tests/ime/check_range_editing.py
+
   url-log:
     name: 安全回归 / Security regressions
     runs-on: ubuntu-latest
