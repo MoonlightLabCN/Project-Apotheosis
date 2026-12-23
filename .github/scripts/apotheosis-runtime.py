@@ -1,6 +1,9 @@
 """Restore the published ARM32 runtime and reconstruct its import libraries."""
 
 from pathlib import Path
+import hashlib
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -68,6 +71,18 @@ def make_import_library(dll_path, library_path, librarian, scratch):
     )
 
 
+def describe_binary(path):
+    pe = pefile.PE(str(path))
+    imports = []
+    if hasattr(pe, "DIRECTORY_ENTRY_IMPORT"):
+        imports = [entry.dll.decode("ascii") for entry in pe.DIRECTORY_ENTRY_IMPORT]
+    return {
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "machine": f"0x{pe.FILE_HEADER.Machine:04x}",
+        "imports": sorted(imports),
+    }
+
+
 def main():
     _, appx, checkout, librarian = sys.argv
     root = Path(checkout)
@@ -88,6 +103,11 @@ def main():
 
     with ZipFile(appx) as archive, TemporaryDirectory() as temp:
         scratch = Path(temp)
+        provenance = {
+            "source_appx": str(appx),
+            "source_appx_sha256": hashlib.sha256(appx.read_bytes()).hexdigest(),
+            "dlls": {},
+        }
         for dll, name in DLLS.items():
             if dll.startswith("icu"):
                 binary_dir, library_dir = icu / "bin", icu / "lib"
@@ -99,6 +119,7 @@ def main():
             library_dir.mkdir(parents=True, exist_ok=True)
             binary = binary_dir / dll
             binary.write_bytes(archive.read(dll))
+            provenance["dlls"][dll] = describe_binary(binary)
             library = library_dir / f"{name}.lib"
             make_import_library(binary, library, librarian, scratch)
             for alias in ALIASES.get(name, ()):
@@ -111,6 +132,9 @@ def main():
                 output = root / "harness/Assets/fonts" / Path(filename).name
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_bytes(archive.read(filename))
+        provenance["nghttp2_present"] = (target / "bin/nghttp2.dll").exists()
+        provenance_path = Path(os.environ["RUNNER_TEMP"]) / "apotheosis-network-runtime.json"
+        provenance_path.write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
