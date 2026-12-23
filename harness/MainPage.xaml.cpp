@@ -638,11 +638,16 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
     h += "a.tile{display:block;min-width:0;text-decoration:none;background:#fff;border-radius:16px;padding:18px 18px 20px;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#202124}";
     h += ".tile .t{font-size:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
     h += ".tile .u{font-size:15px;color:#80868b;margin-top:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
+    h += ".search{display:inline-block;margin-top:22px;padding:12px 22px;border-radius:999px;background:#fff;color:#087f5b;text-decoration:none;font-size:18px;font-weight:600;box-shadow:0 2px 10px rgba(0,0,0,.12)}";
+    h += "@media(prefers-color-scheme:dark){body{background:#101418;color:#f4f7f8}.wrap .sec{color:#b0bcc4}a.tile{background:#1b242b;color:#f4f7f8}.tile .u{color:#9aa8b1}}";
     h += "</style></head><body>";
     const char* gridClass = landscape ? "grid cols4" : "grid";
     h += "<div class='hero'><h1>EdgeHTML Reborn</h1><p>";
     h += U8("\xE7\x8E\xB0\xE4\xBB\xA3\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8\xE5\xBC\x95\xE6\x93\x8E", "A modern browser engine");
-    h += " &middot; Windows 10 Mobile &middot; ARM32</p></div>";
+    h += " &middot; Windows 10 Mobile &middot; ARM32</p>";
+    h += "<a class='search' href='about:search'>";
+    h += U8("\xE6\x90\x9C\xE7\xB4\xA2\xE7\xBD\x91\xE9\xA1\xB5", "Search the web");
+    h += "</a></div>";
     h += "<div class='wrap'>";
     if (tiles.empty()) {
         h += "<p class='sec'>";
@@ -2620,6 +2625,13 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
     ClosePdf();
     std::wstring wurl = url ? std::wstring(url->Data()) : L"about:home";
     const bool isHome = wurl.empty() || wurl == L"about:home";
+    if (wurl == L"about:search") {
+        try {
+            UrlBox->Focus(Windows::UI::Xaml::FocusState::Programmatic);
+            UrlBox->SelectAll();
+        } catch (...) {}
+        return;
+    }
     SignalNavigationCancellation();
     m_interacting = false;
     if (m_loadWatchdog) m_loadWatchdog->Stop();

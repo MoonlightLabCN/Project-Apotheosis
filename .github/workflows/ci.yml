@@ -187,6 +187,14 @@ jobs:
       - name: Check bounded atomic tab persistence
         run: python3 tests/ui/check_tab_persistence.py
 
+  home-search:
+    name: 主页搜索入口 / Home search entry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check home search entry and dark theme
+        run: python3 tests/ui/check_home_search.py
+
   url-log:
     name: 安全回归 / Security regressions
     runs-on: ubuntu-latest
