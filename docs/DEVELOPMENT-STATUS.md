@@ -43,6 +43,8 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P2.4 range ABI | Implemented on stacked branch | `fix/p2-ime-range-editing` (`3310090`, PR #14) adds synchronized selection/range editing APIs for input/textarea and passed CI run 51403565564. Harness routing, contenteditable mapping, and build/device validation remain. |
 | P1.4 stable tab IDs | Implemented on stacked branch | `fix/p1-tab-stable-ids` (`16cdb43`, PR #15) keys async snapshots and switcher callbacks by immutable tab id; version `0.9.0.5`. Transition cleanup, persistence/caps, and no-reload sessions remain. |
 | P1.4 transition cleanup | Implemented on stacked branch | `fix/p1-tab-transition-cleanup` (`427c36c`, PR #16) centralizes gesture/overlay/keyboard cleanup, snapshot capture, operation invalidation, watchdog/loading reset, and pending-navigation cancellation; CI run 51405017070 passed, version `0.9.0.6`. |
+| P1.4 tab persistence | Implemented on stacked branch | `fix/p1-tab-persistence` (`d34543d`, PR #18) adds schema-versioned, bounded, atomically replaced `tabs.json` metadata persistence; CI run 51408039717 passed, version `0.9.0.7`. Device suspend/relaunch and corrupt-file tests remain. |
+| P1.1 home search entry | Implemented on stacked branch | `fix/p1-home-search-entry` (`77571fe`, PR #19) adds an offline `about:search` action focusing the native address bar and dark color-scheme CSS; CI run 51408618218 passed, version `0.9.0.8`. |
 
 ## Existing release/version inventory
 
