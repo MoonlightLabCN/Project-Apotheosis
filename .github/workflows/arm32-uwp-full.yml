@@ -137,11 +137,17 @@ jobs:
           APO_CACHE_KEY: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
         run: |
           $stamp = 'build-clang-gpu/apotheosis-cache-key.txt'
-          if (-not (Test-Path $stamp -PathType Leaf)) { exit 0 }
-          if ((Get-Content $stamp -Raw).Trim() -ne $env:APO_CACHE_KEY) { exit 0 }
+          if (Test-Path $stamp -PathType Leaf) {
+            if ((Get-Content $stamp -Raw).Trim() -ne $env:APO_CACHE_KEY) { exit 0 }
+          } else {
+            Write-Host '::warning::WebKit cache stamp is missing; validating the exact-key cache by its build artifacts.'
+          }
           foreach ($path in 'compile_commands.json', 'lib/bmalloc.lib', 'lib/WTF.lib',
               'lib/JavaScriptCore.lib', 'lib/PAL.lib', 'lib/WebCore.lib') {
-            if (-not (Test-Path "build-clang-gpu/$path" -PathType Leaf)) { exit 0 }
+            if (-not (Test-Path "build-clang-gpu/$path" -PathType Leaf)) {
+              Write-Host "::warning::WebKit cache is incomplete: missing $path"
+              exit 0
+            }
           }
           'ready=true' >> $env:GITHUB_OUTPUT
 
@@ -184,7 +190,7 @@ jobs:
           APO_SIGNING_PFX_BASE64: ${{ secrets.APO_SIGNING_PFX_BASE64 }}
           APO_SIGNING_PASSWORD: ${{ secrets.APO_SIGNING_PASSWORD }}
           APO_TIMESTAMP_URL: ${{ secrets.APO_TIMESTAMP_URL }}
-        run: ./.github/scripts/apotheosis-build.ps1 -Mode Sign
+        run: ./.github/scripts/apotheosis-sign-package.ps1 -Mode Sign
 
       - name: Upload the complete signed browser
         uses: actions/upload-artifact@v4
@@ -228,6 +234,11 @@ jobs:
           sha=$(jq -r '.commit' artifact/build-metadata.json)
           signing=$(tr -d '\r\n' < artifact/signing-type.txt)
           test "$sha" = "$GITHUB_SHA"
+          (cd artifact && sha256sum -c SHA256SUMS.txt)
+          if find artifact -type f \( -iname '*.pfx' -o -iname '*password*' \) | grep -q .; then
+            echo 'Refusing to publish private signing material' >&2
+            exit 1
+          fi
           tag="preview-${version}-${GITHUB_RUN_ID}"
           notes=$(mktemp)
           cat > "$notes" <<EOF
@@ -241,6 +252,7 @@ jobs:
           ## Included
           - Signed AppX and public certificate
           - ARM VCLibs dependency with provenance
+          - Network runtime DLL hashes and import provenance
           - SHA-256 checksums and install notes
 
           ## Validation boundary
@@ -250,23 +262,43 @@ jobs:
           Install/upgrade, cold start, navigation, tabs, long-text IME, network/TLS, GPU/software rendering, media, and background behavior on Lumia 950/950 XL.
           EOF
           repo_url="https://github.com/${GITHUB_REPOSITORY}.git"
-          if git ls-remote --exit-code --tags "$repo_url" "refs/tags/$tag" >/dev/null 2>&1; then
-            tag_sha=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
-            test "$tag_sha" = "$sha"
-            gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null
-          else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$sha" \
+          create_release() {
+            local target_args=()
+            if [ "$#" -gt 0 ]; then target_args=(--target "$1"); fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" "${target_args[@]}" \
               --title "Apotheosis $version ARM32 preview" --notes-file "$notes" \
               --prerelease --latest=false artifact/*
+          }
+          resolve_tag_commit() {
+            local direct peeled
+            direct=$(git ls-remote "$repo_url" "refs/tags/$tag" | cut -f1)
+            test -n "$direct"
+            peeled=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
+            if [ -n "$peeled" ]; then printf '%s\n' "$peeled"; else printf '%s\n' "$direct"; fi
+          }
+          if git ls-remote --exit-code --tags "$repo_url" "refs/tags/$tag" >/dev/null 2>&1; then
+            tag_sha=$(resolve_tag_commit)
+            test "$tag_sha" = "$sha"
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              create_release
+            fi
+          else
+            create_release "$sha"
           fi
+          tag_sha=$(resolve_tag_commit)
+          test "$tag_sha" = "$sha"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
             --json tagName,isPrerelease,assets,url > release.json
           jq -e --arg version "$version" \
-            '.isPrerelease == true and (.assets | any(.name == ("Harness_" + $version + "_ARM.appx")))' \
+            '.isPrerelease == true and
+             ([.assets[].name] | index("Harness_\($version)_ARM.appx") != null) and
+             ([.assets[].name] | index("Harness_\($version)_ARM.cer") != null) and
+             ([.assets[].name] | index("SHA256SUMS.txt") != null) and
+             ([.assets[].name] | index("Microsoft.VCLibs.arm.14.00.appx") != null)' \
             release.json >/dev/null
           latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
           test "$latest_tag" != "$tag"
-          mkdir verified
+          mkdir -p verified
           gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir verified
           (cd verified && sha256sum -c SHA256SUMS.txt)
           echo "Verified preview release: $(jq -r '.url' release.json)"
