@@ -156,7 +156,7 @@ jobs:
           Write-Host "all $($files.Count) tracked .ps1 parse OK"
 
   url-log:
-    name: URL 日志脱敏 / URL log redaction
+    name: 安全回归 / Security regressions
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -166,6 +166,8 @@ jobs:
           /tmp/test-url-log
       - name: Check cross-origin redirect credential guard
         run: python3 tests/network/check_redirect_credentials.py
+      - name: Check trusted error-page hardening
+        run: python3 tests/ui/check_error_page.py
 
   ime-fixture:
     name: IME fixture 隐私与离线约束 / IME fixture
