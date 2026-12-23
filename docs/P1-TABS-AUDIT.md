@@ -67,3 +67,7 @@ Requires a distinct NetworkStorageSession/cookie jar, cache/storage partition, h
 ## Acceptance boundary
 
 Stages A+B can truthfully deliver practical managed tabs with recovery while documenting single-session reload limitations. They do not satisfy no-reload multi-session retention, real background work, or private isolation.
+
+## Stable identity branch
+
+`fix/p1-tab-stable-ids` assigns every tab an immutable id and uses that id for asynchronous snapshot delivery and tab-switcher callbacks. This prevents a late snapshot or click from affecting a different tab after a close/reorder shifts vector indices. It does not change the single-hot-Page reload model; transition cleanup, persistence, caps, and no-reload sessions remain follow-up work.
