@@ -11,6 +11,7 @@
 #include "UrlLog.h"
 #include "AddressBarModel.h"
 #include "NavigationSecurity.h"
+#include "AddressContextActions.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -1309,6 +1310,18 @@ MainPage::MainPage()
     // as early as possible, before the first ManipulationDelta of the gesture arrives.
     ContentArea->ManipulationStarted += ref new Windows::UI::Xaml::Input::ManipulationStartedEventHandler(
         this, &MainPage::OnImageManipStarted);
+
+    // Apotheosis (P1.3): TextBox can mark gesture events handled for its native
+    // selection UI. handledEventsToo keeps the browser's address actions reachable
+    // on both the markup codegen and XamlReader fallback paths.
+    try {
+        if (UrlBox) {
+            UrlBox->AddHandler(Windows::UI::Xaml::UIElement::HoldingEvent,
+                ref new Windows::UI::Xaml::Input::HoldingEventHandler(this, &MainPage::OnUrlHolding), true);
+            UrlBox->AddHandler(Windows::UI::Xaml::UIElement::RightTappedEvent,
+                ref new Windows::UI::Xaml::Input::RightTappedEventHandler(this, &MainPage::OnUrlRightTapped), true);
+        }
+    } catch (...) {}
 
     // Apotheosis (landscape/rotation, 0.1.9.41): watch the presenting elements for size changes
     //   from the very first frame, so a rotation re-lays the page out at the new width instead of
@@ -5761,6 +5774,9 @@ void MainPage::OnHardwareBack(Platform::Object^, Windows::UI::Core::BackRequeste
 {
     using V = Windows::UI::Xaml::Visibility;
     if (OobePanel && OobePanel->Visibility == V::Visible) { e->Handled = true; return; }   // 选语言前拦住,别退出
+    if (m_urlContextFlyout && m_urlContextFlyout->IsOpen) {
+        m_urlContextFlyout->Hide(); e->Handled = true; return;
+    }
     // Apotheosis (link context menu, 0.1.9.42): topmost light-dismiss surface, so it goes first.
     if (LinkMenu && LinkMenu->Visibility == V::Visible) { HideLinkMenu("back"); e->Handled = true; return; }
     if (SuggestPanel && SuggestPanel->Visibility == V::Visible) { HideSuggestions(); e->Handled = true; return; }
@@ -6471,6 +6487,87 @@ void MainPage::OnUrlClear(Platform::Object^, RoutedEventArgs^)
     if (!UrlBox) return;
     UrlBox->Text = ref new String(L"");
     UrlBox->Focus(Windows::UI::Xaml::FocusState::Programmatic);   // 保持编辑态 + 软键盘
+}
+
+// Apotheosis (P1.3): the address field owns clipboard commands, separately from the
+// page selection menu. Holding and right-click share one native Flyout; using the
+// existing commit path keeps paste-and-go identical to Enter and the Go button.
+void MainPage::OnUrlHolding(Platform::Object^, Windows::UI::Xaml::Input::HoldingRoutedEventArgs^ e)
+{
+    if (e->HoldingState != Windows::UI::Input::HoldingState::Started) return;
+    e->Handled = true;
+    ShowUrlContextMenu();
+}
+
+void MainPage::OnUrlRightTapped(Platform::Object^, Windows::UI::Xaml::Input::RightTappedRoutedEventArgs^ e)
+{
+    e->Handled = true;
+    ShowUrlContextMenu();
+}
+
+void MainPage::ShowUrlContextMenu()
+{
+    if (!UrlBox) return;
+    if (m_urlContextFlyout && m_urlContextFlyout->IsOpen) return;
+    m_urlContextUrl = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : std::wstring();
+    HideSuggestions();
+
+    auto rows = ref new StackPanel();
+    rows->MinWidth = 200;
+    auto paste = ref new Button();
+    paste->Content = L8(L"粘贴并前往", L"Paste and go");
+    paste->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Left;
+    paste->Padding = Thickness(14, 10, 14, 10);
+    paste->MinHeight = 40;
+    paste->Click += ref new RoutedEventHandler(this, &MainPage::OnUrlPasteAndGo);
+    rows->Children->Append(paste);
+
+    auto copy = ref new Button();
+    copy->Content = L8(L"复制网址", L"Copy URL");
+    copy->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Left;
+    copy->Padding = Thickness(14, 10, 14, 10);
+    copy->MinHeight = 40;
+    copy->IsEnabled = !m_urlContextUrl.empty();
+    copy->Click += ref new RoutedEventHandler(this, &MainPage::OnUrlCopy);
+    rows->Children->Append(copy);
+
+    auto flyout = ref new Flyout();
+    flyout->Content = rows;
+    flyout->Placement = Windows::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::Top;
+    m_urlContextFlyout = flyout;
+    m_urlContextFlyout->ShowAt(UrlBox);
+}
+
+void MainPage::OnUrlPasteAndGo(Platform::Object^, RoutedEventArgs^)
+{
+    if (m_urlContextFlyout) m_urlContextFlyout->Hide();
+    Platform::String^ clipboardText = nullptr;
+    try {
+        clipboardText = Windows::ApplicationModel::DataTransfer::Clipboard::GetContent()->GetTextAsync()->GetResults();
+    } catch (...) {}
+    const std::wstring trimmed = AddressContextActions::TrimClipboardAddress(
+        clipboardText ? std::wstring(clipboardText->Data()) : std::wstring());
+    if (trimmed.empty()) {
+        TitleText->Text = L8(L"剪贴板为空", L"Clipboard is empty");
+        RevealTitleRow();
+        return;
+    }
+    CommitUrlNavigation(ref new String(trimmed.c_str()));
+}
+
+void MainPage::OnUrlCopy(Platform::Object^, RoutedEventArgs^)
+{
+    if (m_urlContextFlyout) m_urlContextFlyout->Hide();
+    if (m_urlContextUrl.empty()) return;
+    try {
+        auto data = ref new Windows::ApplicationModel::DataTransfer::DataPackage();
+        data->SetText(ref new String(m_urlContextUrl.c_str()));
+        Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(data);
+        TitleText->Text = L8(L"已复制网址", L"URL copied");
+    } catch (...) {
+        TitleText->Text = L8(L"无法复制网址", L"Could not copy URL");
+    }
+    RevealTitleRow();
 }
 
 void MainPage::OnUrlGotFocus(Platform::Object^, RoutedEventArgs^)
