@@ -1377,7 +1377,7 @@ MainPage::MainPage()
     if (!m_langSet) { if (OobePanel) OobePanel->Visibility = Windows::UI::Xaml::Visibility::Visible; }
     else { ApplyLanguage(); }
     // 初始化标签集合:活动标签的实时状态用全局成员表示,此处占位 1 个(首次导航填充其全局状态)。
-    { Tab t0; t0.currentUrl = g_homeUrl; m_tabs.push_back(t0); m_activeTab = 0; }
+    { Tab t0; t0.id = m_nextTabId++; t0.currentUrl = g_homeUrl; m_tabs.push_back(t0); m_activeTab = 0; }
     UpdateTabCount();
     // GPU 崩溃环路保护:上次自动开 GPU 没干净返回(标记残留)→ 这次别再默认开,并持久化关掉(避免每次启动即崩)。
     {
@@ -6787,7 +6787,7 @@ void MainPage::CancelPendingLinkMenu(const char* why)
 void MainPage::OpenUrlInBackgroundTab(const std::wstring& url)
 {
     if (url.empty()) return;
-    Tab t;
+    Tab t; t.id = m_nextTabId++;
     t.currentUrl = url;
     t.navStack.push_back(url);   // 新标签的历史起点:该标签内后退无处可去
     t.navIndex = 0;
@@ -7967,7 +7967,7 @@ void MainPage::OpenUrlInNewTab(const std::string& url)
 
     std::wstring wide = Utf8ToWide(url);
     SaveActiveTab();
-    Tab t; t.currentUrl = wide;
+    Tab t; t.id = m_nextTabId++; t.currentUrl = wide;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
     // 与 NewTab() 同样的作废流程:换 op 序号让在途回调失效,清导航栈/缩放/标题。
@@ -8341,12 +8341,13 @@ void MainPage::CaptureActiveTabSnapshot()
     if (!m_sessionActive || m_loading) return;   // 旧会话或半加载画面不能用作当前标签的快照
     const int idx = m_activeTab;
     if (idx < 0 || idx >= (int)m_tabs.size()) return;
+    const unsigned long long tabId = m_tabs[idx].id;
     const bool gpu = m_gpuPresent;
     const std::wstring url = m_currentUrl;   // 防串位:回调落地时按 URL 校验这一格还是同一个页面
     CoreDispatcher^ disp = this->Dispatcher;
     Platform::Agile<MainPage^> self(this);
     const unsigned long long seq = ++m_snapSeq;
-    WebEngine::instance().post([disp, self, idx, gpu, url, seq]() {
+    WebEngine::instance().post([disp, self, tabId, gpu, url, seq]() {
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         // Apotheosis (landscape/rotation): the viewport the engine is about to paint at, read on
         //   the engine thread so it is the one the pixels really have (kW/kH move on the UI thread
@@ -8363,12 +8364,13 @@ void MainPage::CaptureActiveTabSnapshot()
         } catch (...) { rc = -1; }
         if (rc != 0) return;   // 抓不到就没有快照,退回原来的行为(零回归)
         try {
-            disp->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler([self, rgba, idx, url, seq, snapW, snapH]() {
+            disp->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler([self, rgba, tabId, url, seq, snapW, snapH]() {
                 MainPage^ s = self.Get();
                 if (!s) return;
-                if (idx < 0 || idx >= (int)s->m_tabs.size()) return;   // 期间关过标签
+                const int idx = s->FindTabIndexById(tabId);
+                if (idx < 0) return;                                   // 期间关过标签
                 if (idx == s->m_activeTab) return;                     // 又切回来了:活动标签不留快照
-                if (s->m_tabs[idx].currentUrl != url) return;          // 索引左移/该格换了页面
+                if (s->m_tabs[idx].currentUrl != url) return;          // 同一个标签换了页面
                 s->m_tabs[idx].snapshot = rgba;
                 s->m_tabs[idx].snapSeq = seq;
                 s->m_tabs[idx].snapW = snapW;
@@ -8468,6 +8470,15 @@ void MainPage::SaveActiveTab()
     }
 }
 
+int MainPage::FindTabIndexById(unsigned long long id) const
+{
+    for (size_t i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs[i].id == id)
+            return static_cast<int>(i);
+    }
+    return -1;
+}
+
 void MainPage::RestoreTab(int i)
 {
     if (i < 0 || i >= (int)m_tabs.size()) return;
@@ -8501,7 +8512,7 @@ void MainPage::NewTab()
     EndGesture(GestureEnd::TabSwitch);   // Apotheosis (review 2026-09-04 item 3): see RestoreTab
     SaveActiveTab();
     CaptureActiveTabSnapshot();   // Apotheosis: 离开的标签留一帧,切回来时秒出画面
-    Tab t; t.currentUrl = g_homeUrl;
+    Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
     // 清空全局,作废在途,重载主页。
@@ -8523,7 +8534,7 @@ void MainPage::CloseTab(int i)
     bool wasActive = (i == m_activeTab);
     m_tabs.erase(m_tabs.begin() + i);
     if (m_tabs.empty()) {                      // 关到空:留一个主页标签
-        Tab t; t.currentUrl = g_homeUrl;
+        Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
         m_tabs.push_back(t);
         m_activeTab = 0;
         ++m_opSeq; m_interacting = false; if (m_loadWatchdog) m_loadWatchdog->Stop();
@@ -8597,10 +8608,12 @@ void MainPage::RebuildTabSwitcher()
         sw->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
         sw->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
         sw->Content = MakeRow(ref new String(title.c_str()), ref new String(sub.c_str()), active ? accent : white);
-        sw->Click += ref new RoutedEventHandler([self, idx](Platform::Object^, RoutedEventArgs^) {
+        sw->Click += ref new RoutedEventHandler([self, tabId = t.id](Platform::Object^, RoutedEventArgs^) {
             MainPage^ s = self.Get(); if (!s) return;
+            const int target = s->FindTabIndexById(tabId);
+            if (target < 0) return;
             s->HideTabSwitcher();
-            s->SwitchTab(idx);
+            s->SwitchTab(target);
         });
         cell->Children->Append(sw);
 
@@ -8612,9 +8625,11 @@ void MainPage::RebuildTabSwitcher()
         cb->Width = 44; cb->Height = 44;
         cb->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Right;
         cb->VerticalAlignment = Windows::UI::Xaml::VerticalAlignment::Center;
-        cb->Click += ref new RoutedEventHandler([self, idx](Platform::Object^, RoutedEventArgs^) {
+        cb->Click += ref new RoutedEventHandler([self, tabId = t.id](Platform::Object^, RoutedEventArgs^) {
             MainPage^ s = self.Get(); if (!s) return;
-            s->CloseTab(idx);
+            const int target = s->FindTabIndexById(tabId);
+            if (target < 0) return;
+            s->CloseTab(target);
             s->RebuildTabSwitcher();
         });
         cell->Children->Append(cb);
