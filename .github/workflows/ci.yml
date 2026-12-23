@@ -155,6 +155,18 @@ jobs:
           if ($fail) { exit 1 }
           Write-Host "all $($files.Count) tracked .ps1 parse OK"
 
+  url-log:
+    name: URL 日志脱敏 / URL log redaction
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run host redaction tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/network/test_url_log.cpp -o /tmp/test-url-log
+          /tmp/test-url-log
+      - name: Check cross-origin redirect credential guard
+        run: python3 tests/network/check_redirect_credentials.py
+
   ime-fixture:
     name: IME fixture 隐私与离线约束 / IME fixture
     runs-on: ubuntu-latest
