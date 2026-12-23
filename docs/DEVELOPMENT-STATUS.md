@@ -75,3 +75,17 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | Node | Commit | Actions run | Preview | AppX version / signing | Automated checks | Device tests / blockers |
 |---|---|---|---|---|---|---|
 | P0 baseline | Pending | Pending | Pending | Pending | Pending | Device install and runtime pending |
+
+## Post-baseline integration order
+
+After the exact P0 baseline succeeds and its `0.9.0.1` preview is verified, integrate in this order:
+
+1. PR #12 — release retry/asset hardening (`0.9.0.1`, no bump).
+2. PR #13 — ARM network runtime provenance (`0.9.0.1`, no bump).
+3. PR #9 — network credential/log hardening (`0.9.0.2`).
+4. PR #10 — trusted error-page hardening (`0.9.0.3`).
+5. PR #14 — IME selection/range ABI (`0.9.0.4`).
+6. PR #15 — stable tab identities (`0.9.0.5`).
+7. PR #16 — centralized tab transition cleanup (`0.9.0.6`).
+
+PRs #12 and #13 may swap. PRs #9 → #10 → #14 → #15 → #16 are a hard ancestry chain. A disposable-clone simulation of the full sequence passed all host/structural checks and preserved byte-identical ABI headers. Known textual conflicts are limited to `.github/workflows/ci.yml`, `docs/DEVELOPMENT-STATUS.md`, and `docs/P2-NETWORK-AUDIT.md`; preserve the current dev ledger/jobs and union the network audit sections.
