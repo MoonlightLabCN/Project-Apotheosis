@@ -17,6 +17,8 @@ if "Remove-Item -LiteralPath $pfxFile" not in script:
     raise SystemExit("temporary PFX is not removed")
 if "certutil.exe -f -addstore Root $cerFile" not in script:
     raise SystemExit("public certificate trust step is missing")
+if "[System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature" not in script:
+    raise SystemExit("ephemeral signing uses the wrong X509KeyUsageFlags namespace")
 if "'WebCoreDriver-gpu.dll'" in script:
     raise SystemExit("statically linked WebCoreDriver must not be required as a packaged DLL")
 if 'Get-Item "$unpacked\\Harness.exe"' not in script:

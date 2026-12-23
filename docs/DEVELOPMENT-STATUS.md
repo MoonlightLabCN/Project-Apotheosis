@@ -38,7 +38,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | Isolated PR #10 | Stacked on PR #9 | `fix/p1-error-page-safety` (`23a778c`) hardens trusted error HTML with escaping, bounds, CSP, viewport, and themes; CI run 51398678314 passed. |
 | Isolated PR #11 | Ready for later integration | `test/p2-ime-fixture` (`96ee54c`) adds the offline privacy-safe IME fixture and CI constraint check; CI run 51399103247 passed. |
 | P0 release retry hardening | Implemented on isolated branch | `ci/p0-release-retry` verifies artifact checksums before publish, rejects private signing files, recovers an existing tag with a missing release, rechecks tag SHA, and verifies required release assets. |
-| P0 persistent signing fix | Implemented on release retry branch | Persistent PFX loading now requires a private key and exports the public CER before trust/verification; the previous path could reach `certutil`/certificate hashing without `$cerFile`. |
+| P0 persistent signing fix | Implemented on release retry branch | Persistent PFX loading now requires a private key and exports the public CER before trust/verification; the ephemeral certificate path also uses the correct `X509Certificates.X509KeyUsageFlags` type observed failing in run 51395509563. |
 | P0 package asset fix | Implemented on release retry branch | Removed the incorrect requirement to package `WebCoreDriver-gpu.dll`; the driver is statically linked into `Harness.exe`, and the full-host size/ARM PE checks remain. Signing/package verification lives in `apotheosis-sign-package.ps1` so the cache-keyed `apotheosis-build.ps1` stays byte-identical and the completed WebKit cache can be reused. |
 
 ## Existing release/version inventory
