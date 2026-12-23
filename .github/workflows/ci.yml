@@ -185,6 +185,46 @@ jobs:
       - name: Check trusted error-page hardening
         run: python3 tests/ui/check_error_page.py
 
+  ime-fixture:
+    name: IME fixture 隐私与离线约束 / IME fixture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synthetic-data and offline constraints
+        run: python3 tests/ime/check_fixture.py
+
+  network-provenance:
+    name: 网络运行期来源 / Network runtime provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check provenance generation and packaging
+        run: python3 tests/network/check_runtime_provenance.py
+
+  preview-verifier:
+    name: Preview 独立校验 / Preview verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run preview verifier unit tests
+        run: python3 -m unittest discover -s tests/release -p 'test_*.py'
+
+  signing-path:
+    name: 签名路径 / Signing path
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check persistent and test signing paths
+        run: python3 tests/release/check_signing.py
+
+  publish-tag:
+    name: 发布标签校验 / Publish tag resolver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check lightweight and annotated tag handling
+        run: python3 tests/release/check_publish_tag.py
+
   docs:
     name: 文档与模板 / Docs & templates
     runs-on: ubuntu-latest
