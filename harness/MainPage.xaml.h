@@ -128,6 +128,12 @@ namespace Harness {
         void OnUrlClear(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void SetUrlEditingChrome(bool editing);   // 刷新/停止键 <-> 白色清除键
         void HideUrlBoxDeleteButton();            // 收起 UrlBox 模板自带的 ✕(地址栏用胶囊右侧那个)
+        // 地址栏长按/右键菜单:粘贴并前往、复制当前编辑的 URL。
+        void OnUrlHolding(Platform::Object^ sender, Windows::UI::Xaml::Input::HoldingRoutedEventArgs^ e);
+        void OnUrlRightTapped(Platform::Object^ sender, Windows::UI::Xaml::Input::RightTappedRoutedEventArgs^ e);
+        void ShowUrlContextMenu();
+        void OnUrlPasteAndGo(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
+        void OnUrlCopy(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
 
         // ---- 动作面板(菜单键弹出的 action sheet)----
         void ShowActionMenu();
@@ -607,6 +613,8 @@ namespace Harness {
         bool m_uaMobile { true };     // UA 模式:true=手机(默认),false=桌面
         bool m_urlSyncing { false };  // 正在程序化改 UrlBox.Text(导航/回调同步地址栏)→ 抑制建议下拉回环
         bool m_urlFocused { false };  // 地址栏是否聚焦(编辑中)→ 仅聚焦时才弹建议,杜绝"莫名其妙弹出"
+        Windows::UI::Xaml::Controls::Flyout^ m_urlContextFlyout { nullptr };
+        std::wstring m_urlContextUrl; // 打开菜单时的编辑文本;Flyout 取焦不应复制被回退的旧 URL
         // Apotheosis (2026-09-07): select-all-on-focus bookkeeping — see OnUrlGotFocus(). The token
         // lets a LostFocus/GotFocus pair that runs before the deferred SelectAll fires cancel the
         // stale one instead of selecting text in a box the user has already left or re-entered.

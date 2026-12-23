@@ -175,6 +175,18 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/shell/test_navigation_security.cpp -o /tmp/test-navigation-security
           /tmp/test-navigation-security
 
+  address-context-actions:
+    name: 地址栏上下文动作 / Address context actions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run clipboard address tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/shell/test_address_context_actions.cpp -o /tmp/test-address-context-actions
+          /tmp/test-address-context-actions
+      - name: Check URL context menu wiring and commands
+        run: python3 tests/ui/check_url_context_actions.py
+
   ime-range:
     name: IME range ABI / IME range editing
     runs-on: ubuntu-latest
