@@ -34,3 +34,7 @@ Scope: static review of the current built-in home/new-tab path.
 ## Acceptance boundary
 
 This work can be delivered without a multi-session engine rewrite. Private-mode behavior must wait for real storage/history isolation; a visual private flag alone is not acceptable.
+
+## Home search entry branch
+
+`fix/p1-home-search-entry` adds an offline home-page search action that focuses and selects the native address bar through `about:search`, avoiding a second input stack on the static page. It also adds a dark color-scheme media query. Shortcut management, privacy-aware empty states, and distinct home/new-tab/startup behavior remain follow-up work.
