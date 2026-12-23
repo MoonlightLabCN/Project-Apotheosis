@@ -165,6 +165,16 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/shell/test_address_normalize.cpp -o /tmp/test-address-normalize
           /tmp/test-address-normalize
 
+  navigation-security:
+    name: 导航安全状态 / Navigation security state
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run navigation security tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/shell/test_navigation_security.cpp -o /tmp/test-navigation-security
+          /tmp/test-navigation-security
+
   ime-range:
     name: IME range ABI / IME range editing
     runs-on: ubuntu-latest

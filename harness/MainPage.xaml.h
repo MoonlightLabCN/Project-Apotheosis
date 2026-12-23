@@ -580,6 +580,7 @@ namespace Harness {
         std::vector<std::wstring> m_navStack;
         int m_navIndex { -1 };
         bool m_loading { false };
+        bool m_lastLoadOk { true };
         std::shared_ptr<std::atomic<bool>> m_navigationCancelled;
 
         std::vector<Entry> m_bookmarks;   // 收藏
