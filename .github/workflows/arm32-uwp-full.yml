@@ -252,6 +252,7 @@ jobs:
           ## Included
           - Signed AppX and public certificate
           - ARM VCLibs dependency with provenance
+          - Network runtime DLL hashes and import provenance
           - SHA-256 checksums and install notes
 
           ## Validation boundary
