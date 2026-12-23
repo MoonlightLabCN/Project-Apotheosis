@@ -36,12 +36,20 @@ namespace Harness {
 
     // 标签(Mode A:单热会话+快照)。只有活动标签是引擎活会话;其余只存状态,切回时重载。
     // 活动标签的"实时状态"用 MainPage 现有全局成员表示;切换时与本结构互拷。
+    struct TabViewport {
+        float scale { 0.0f };
+        int scrollX { 0 };
+        int scrollY { 0 };
+        int width { 0 };
+        int height { 0 };
+    };
+
     struct Tab {
         std::vector<std::wstring> navStack;
         int navIndex { -1 };
         std::wstring currentUrl { L"about:home" };
         std::wstring currentTitle;
-        float pageScale { 1.0f };
+        TabViewport viewport;
         // Apotheosis: 切走前抓下的最后一帧(RGBA8888,kW×kH,~3 MB)。只有**非活动**标签持有;
         // 切回来时先贴出它、再让真实重载在下面跑。snapSeq 用于超出
         // 上限时丢最老的一张。
@@ -216,14 +224,17 @@ namespace Harness {
         void OnPrimaryAction(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
 
         // ---- 导航 ----
-        void NavigateTo(Platform::String^ url, bool pushHistory);
+        void NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup = true,
+                        TabViewport savedViewport = {});
         void UpdateNavButtons();
         void SetLoading(bool loading);
+        void SignalNavigationCancellation();
         void AdoptFinalUrl(const std::wstring& finalUrl);   // 0.1.9: 重定向后的真实文档 URL
 
         // 0.1.9 异步 UI 请求(引擎 → shell)。见 port/PortUIBridge.h。
         // DrainUIRequests 在**引擎线程**跑(每个可能执行页面脚本的 job 末尾调一次),其余三个在 UI 线程。
-        static void DrainUIRequests(Windows::UI::Core::CoreDispatcher^ disp, Platform::Agile<MainPage^> self);
+        static void DrainUIRequests(Windows::UI::Core::CoreDispatcher^ disp, Platform::Agile<MainPage^> self,
+                                    unsigned long long operation = 0);
         void OnEngineUIRequest(int kind, unsigned long long id, const std::string& payload);
         void ShowFileChooser(unsigned long long id, const std::string& payload);   // <input type=file>
         void ShowScriptAlert(const std::string& message);                          // window.alert()
@@ -236,7 +247,7 @@ namespace Harness {
         void OnPromptBoxCancel(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void AnswerActivePrompt(const char* answerUtf8);
         void OpenUrlInNewTab(const std::string& url);                              // window.open() / target=_blank
-        void OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk);
+        void OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk, bool restoredZoom = false);
         void OnLoadWatchdog(Platform::Object^ sender, Platform::Object^ e);
         // 网页点击:有会话则把点击转发到引擎(按钮/表单/链接统一走真实事件);无会话(主页)走链接表。
         void OnPageTapped(Platform::Object^ sender, Windows::UI::Xaml::Input::TappedRoutedEventArgs^ e);
@@ -272,6 +283,9 @@ namespace Harness {
         //   DataPackage is UI-thread-only and the engine may never wait on this thread.
         //   ShowContextMenu(isLink) picks which rows the card shows; these four are its rows.
         void ShowContextMenu(bool isLink);
+        void ExtendPageSelection(int x, int y);
+        Windows::UI::Xaml::Controls::Button^ m_extendSelectionButton;
+        bool m_selectingEndpoint { false };
         void OnCtxCopyLink(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void OnCtxCopy(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
         void OnCtxSelectAll(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
@@ -279,7 +293,6 @@ namespace Harness {
         // Engine <-> UWP clipboard shuttle. Both run on the engine thread (the harness already
         // serialises every C ABI call there); the DataPackage calls inside them run on the UI
         // thread, so neither ever blocks the engine.
-        void ClipboardPushToSystem();
         void ClipboardPullFromSystem();
         // Apotheosis (0.2.5.15): <select> popup (UIRequestSelect). Same async request/response
         // shape as the file chooser: the engine queues, the shell shows, the shell answers with
@@ -488,14 +501,14 @@ namespace Harness {
         // 输入法:点中可编辑元素后唤起屏幕键盘;键入转发给引擎活会话。
         void OnImeTextChanged(Platform::Object^ sender, Windows::UI::Xaml::Controls::TextChangedEventArgs^ e);
         void OnImeKeyDown(Platform::Object^ sender, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e);
-        void OpenKeyboard();
+        void OpenKeyboard(int inputKind);
         void CloseKeyboard();
         // Apotheosis: action menu / settings / tab switcher all cover the address bar — hide the
         //   OS keyboard and actually move focus off UrlBox (TryHide() alone can let it reappear on
         //   the next tap while UrlBox still has focus).
         void DismissKeyboardForOverlay();
         // kind: 0=插入文本(text),1=回车,2=退格。转发到引擎并重绘。
-        void SendKeyToEngine(int kind, Platform::String^ text);
+        void SendKeyToEngine(int kind, Platform::String^ text, const std::string& oldSuffix = {});
         // GPU 路径1 探针:SwapChainPanel 就绪后启动 ANGLE 三角形探针(验 GPU 管线在 App Container 通)。
         //   GPU 优先启动时改为在此起引擎 GPU(探针会占住同一面板的窗口表面,故那条路径下不跑探针)。
         void OnGpuPanelLoaded(Platform::Object^ sender, Windows::UI::Xaml::RoutedEventArgs^ e);
@@ -533,7 +546,22 @@ namespace Harness {
         void ShowDrawer(DrawerTab tab);
         void HideDrawer();
         void RebuildDrawerList();
-        void StartDownload(Platform::String^ url);
+        void StartDownload(Platform::String^ url, const std::wstring& suggestedName = {}, bool previewPdf = false);
+        void ShowPdf(Platform::String^ url);
+        void ClosePdf();
+        void LoadPdfFile(const std::wstring& path, unsigned long long generation);
+        void RenderPdfPage(unsigned index);
+        Windows::UI::Xaml::Controls::Grid^ m_pdfViewer;
+        Windows::UI::Xaml::Controls::ScrollViewer^ m_pdfScroll;
+        Windows::UI::Xaml::Controls::Image^ m_pdfImage;
+        Windows::UI::Xaml::Controls::TextBlock^ m_pdfStatus;
+        Windows::UI::Xaml::Controls::Button^ m_pdfPrevious;
+        Windows::UI::Xaml::Controls::Button^ m_pdfNext;
+        Windows::Data::Pdf::PdfDocument^ m_pdfDocument;
+        unsigned m_pdfIndex { 0 };
+        unsigned long long m_pdfGeneration { 0 };
+        std::wstring m_pdfPath;
+        std::vector<std::wstring> m_activeDownloadPaths;
 
         // ---- 数据 + 持久化 ----
         void LoadData();
@@ -547,6 +575,7 @@ namespace Harness {
         std::vector<std::wstring> m_navStack;
         int m_navIndex { -1 };
         bool m_loading { false };
+        std::shared_ptr<std::atomic<bool>> m_navigationCancelled;
 
         std::vector<Entry> m_bookmarks;   // 收藏
         std::vector<Entry> m_historyList; // 历史记录(最新在前)

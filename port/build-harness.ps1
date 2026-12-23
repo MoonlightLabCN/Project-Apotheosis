@@ -21,6 +21,7 @@ param(
     # (defaults: <root>\build-clang-gpu and <root>\port, see Harness.vcxproj).
     [string]$EngineBuildDir = '',
     [string]$DriverDir = '',
+    [switch]$UnsignedPackage,
     [switch]$Clean
 )
 
@@ -55,6 +56,7 @@ $commonArgs = @(
     "/p:ApotheosisVcpkgRoot=$VcpkgRoot",
     "/p:ApotheosisIcuRoot=$IcuRoot"
 )
+if ($UnsignedPackage) { $commonArgs += '/p:AppxPackageSigningEnabled=false' }
 if ($EngineBuildDir) { $commonArgs += "/p:ApotheosisEngineBuildDir=$EngineBuildDir" }
 if ($DriverDir) { $commonArgs += "/p:ApotheosisDriverDir=$DriverDir" }
 Write-Host "=== Harness: XAML=$XamlMode, SDK=$SdkVersion, MSVC=$VCToolsVersion, Platform=ARM (ARM32) ===" -ForegroundColor Cyan

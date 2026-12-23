@@ -203,7 +203,14 @@ void WebCoreClearCookies();
 // Load a URL into a persistent session, then forward clicks/scroll to the live
 // document so buttons/forms/links work via real events and lazy images load on
 // scroll. All calls must be serialized on the single engine thread. 0 on success.
+// Navigation was handled by the shell (a download or an inline PDF). No pixels were written.
+enum { WEBCORE_LOAD_HANDLED = 1 };
 int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA);
+// The callback runs on the engine thread and may be called during the load pump.
+// A nonzero result cancels the load (-16) and tears down its partial session.
+typedef int (*WebCoreLoadCancellationCheck)(void* context);
+int WebCoreSessionLoadInterruptible(const char* url, int w, int h, uint8_t* outRGBA,
+                                    WebCoreLoadCancellationCheck shouldCancel, void* context);
 void WebCoreCloseSession();
 int WebCoreClickAt(int x, int y, uint8_t* outRGBA);   // (x,y) = bitmap/viewport px
 // Apotheosis (double-tap zoom, 2026-09-09): like WebCoreClickAt, but the dispatched mousedown/
@@ -213,6 +220,8 @@ int WebCoreClickAt(int x, int y, uint8_t* outRGBA);   // (x,y) = bitmap/viewport
 // not-zoomable), so the page still gets the real dblclick a two-click page expects.
 // WebCoreClickAt above is unchanged (equivalent to clickCount=1).
 int WebCoreClickAtCount(int x, int y, int clickCount, uint8_t* outRGBA);
+int WebCoreClickAtCountInterruptible(int x, int y, int clickCount, uint8_t* outRGBA,
+                                     WebCoreLoadCancellationCheck shouldCancel, void* context);
 int WebCoreScrollBy(int dx, int dy, uint8_t* outRGBA); // dx>0 right, dy>0 down
 
 // Apotheosis (instant pan): where the main frame actually is. The harness applies a touch pan to
@@ -307,6 +316,10 @@ int WebCoreLongPressAt(int x, int y, int holdMs, int flags, uint8_t* outRGBA);
 // (Editor::performCutOrCopy / Editor::paste / FrameSelection::selectAllOnDocument);
 // the clipboard buffer itself is drained/filled by the Get/Set pair. Returns 0 on
 // success, negative on the usual driver error codes (no session, busy, ...).
+// Select the word at the given viewport pixel coordinates, without a click.
+int WebCoreSelectWordAt(int x, int y, uint8_t* outRGBA);
+// Extend the selection to the tapped position, keeping the originally selected word.
+int WebCoreExtendSelectionAt(int x, int y, uint8_t* outRGBA);
 int WebCoreCopySelection(void);
 int WebCoreCutSelection(void);
 int WebCorePaste(void);
@@ -318,6 +331,10 @@ int WebCoreSelectAll(void);
 // -1 when the buffer is empty; WebCoreClipboardSetText replaces the buffer.
 int WebCoreClipboardGetText(char* outUtf8, int cap);
 int WebCoreClipboardSetText(const char* utf8);
+// A pending page/editor write, separate from text imported for paste. With outUtf8
+// null, return the byte length without consuming. An exact copy consumes it.
+// Returns -1 for no write and -2 for insufficient capacity (including the terminator).
+int WebCoreTakeClipboardWrite(char* outUtf8, int cap);
 
 // Apotheosis (pinch on map widgets, 2026-09-06): `notches` ctrl+wheel clicks at (x,y), positive =
 // wheel up = zoom in, one notch = 120 px of delta and one wheel tick (what a real mouse wheel
@@ -464,9 +481,18 @@ void WebCoreSetBottomOcclusion(int enginePx);
 int WebCoreRevealFocusedElement(void);
 
 int WebCoreGetUrl(char* buf, int len);
+enum WebCoreInputKind {
+    WebCoreInputNone, WebCoreInputText, WebCoreInputSearch, WebCoreInputEmail,
+    WebCoreInputNumber, WebCoreInputTelephone, WebCoreInputUrl, WebCoreInputPassword
+};
+int WebCoreFocusedInputKind(void);
 int WebCoreFocusedEditable();                         // 1 if an editable element is focused
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA);   // insert text into focused editable
+// Replace the old IME suffix with the new suffix in one edit/render pass.
+int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA);
 int WebCoreKeyAction(int action, uint8_t* outRGBA);   // 0=Backspace, 1=Enter
+int WebCoreKeyActionInterruptible(int action, uint8_t* outRGBA,
+                                  WebCoreLoadCancellationCheck shouldCancel, void* context);
 void WebCoreSetUserAgentMobile(int mobile);           // 1=mobile iPhone UA (default), 0=desktop Edge UA
 void WebCoreSetUserAgentString(const char* ua);       // custom UA override (non-empty wins over mobile/desktop; empty clears)
 void WebCoreSetSpeculativePrefetch(int enabled);      // <script type="speculationrules"> prefetch, default off; sticky (live page + new sessions)

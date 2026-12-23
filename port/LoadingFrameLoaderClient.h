@@ -45,7 +45,8 @@ public:
     // ---- driver-pollable load state -------------------------------------
     bool loadFinished() const { return m_loadFinished; }
     bool loadFailed() const { return m_loadFailed; }
-    void resetLoadState() { m_loadFinished = false; m_loadFailed = false; }
+    bool responseHandedOff() const { return m_responseHandedOff; }
+    void resetLoadState() { m_loadFinished = false; m_loadFailed = false; m_responseHandedOff = false; }
 
     // ---- optional completion callback -----------------------------------
     // Invoked at most once, on the main thread, from dispatchDidFinishLoad() /
@@ -235,6 +236,7 @@ private:
 
     bool m_loadFinished { false };
     bool m_loadFailed { false };
+    bool m_responseHandedOff { false };
     WTF::Function<void(bool failed)> m_loadCompletionHandler;
 };
 
