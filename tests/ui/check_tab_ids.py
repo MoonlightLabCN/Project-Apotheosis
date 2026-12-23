@@ -18,9 +18,9 @@ for needle in (
         raise SystemExit(f"stable tab identity missing: {needle}")
 
 creations = re.findall(r"\bTab\s+[A-Za-z_][A-Za-z0-9_]*\s*;", source)
-if len(creations) != 5:
-    raise SystemExit(f"expected 5 tab creation sites, found {len(creations)}")
-if source.count("t.id = m_nextTabId++;") + source.count("t0.id = m_nextTabId++;") != 5:
+if len(creations) != 6:
+    raise SystemExit(f"expected 6 tab creation sites, found {len(creations)}")
+if source.count("t.id = m_nextTabId++;") + source.count("tab.id = m_nextTabId++;") != 6:
     raise SystemExit("every tab creation site must assign a stable id")
 
 version = tuple(map(int, re.search(r'Version="(\d+)\.(\d+)\.(\d+)\.(\d+)"', manifest).groups()))
