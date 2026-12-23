@@ -125,9 +125,13 @@ try {
         $password = $env:APO_SIGNING_PASSWORD
         $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
             $pfxFile, $password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+        if (-not $certificate.HasPrivateKey) {
+            throw 'Persistent signing certificate does not contain a private key.'
+        }
         if ($certificate.Subject -ne [string]$identity.Publisher) {
             throw "Signing certificate subject '$($certificate.Subject)' does not match manifest Publisher '$($identity.Publisher)'."
         }
+        [IO.File]::WriteAllBytes($cerFile, $certificate.Export('Cert'))
         $signingType = 'persistent'
     } else {
         $password = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))

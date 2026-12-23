@@ -38,6 +38,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | Isolated PR #10 | Stacked on PR #9 | `fix/p1-error-page-safety` (`23a778c`) hardens trusted error HTML with escaping, bounds, CSP, viewport, and themes; CI run 51398678314 passed. |
 | Isolated PR #11 | Ready for later integration | `test/p2-ime-fixture` (`96ee54c`) adds the offline privacy-safe IME fixture and CI constraint check; CI run 51399103247 passed. |
 | P0 release retry hardening | Implemented on isolated branch | `ci/p0-release-retry` verifies artifact checksums before publish, rejects private signing files, recovers an existing tag with a missing release, rechecks tag SHA, and verifies required release assets. |
+| P0 persistent signing fix | Implemented on release retry branch | Persistent PFX loading now requires a private key and exports the public CER before trust/verification; the previous path could reach `certutil`/certificate hashing without `$cerFile`. |
 
 ## Existing release/version inventory
 
