@@ -105,7 +105,7 @@ def main():
         scratch = Path(temp)
         provenance = {
             "source_appx": str(appx),
-            "source_appx_sha256": hashlib.sha256(appx.read_bytes()).hexdigest(),
+            "source_appx_sha256": hashlib.sha256(Path(appx).read_bytes()).hexdigest(),
             "dlls": {},
         }
         for dll, name in DLLS.items():

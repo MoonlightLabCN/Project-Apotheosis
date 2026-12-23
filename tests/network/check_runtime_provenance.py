@@ -7,6 +7,7 @@ build = Path(".github/scripts/apotheosis-build.ps1").read_text(encoding="utf-8")
 for needle in (
     "apotheosis-network-runtime.json",
     "source_appx_sha256",
+    "hashlib.sha256(Path(appx).read_bytes()).hexdigest()",
     "provenance[\"dlls\"][dll] = describe_binary(binary)",
     "provenance[\"nghttp2_present\"]",
 ):
