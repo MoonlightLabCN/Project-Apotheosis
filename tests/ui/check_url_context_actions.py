@@ -37,7 +37,7 @@ for needle in (
     "AddressContextActions::TrimClipboardAddress(",
     "m_urlContextUrl = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : std::wstring();",
     "CommitUrlNavigation(ref new String(trimmed.c_str()))",
-    "Clipboard::GetContent()",
+    "Clipboard::GetContent()->GetTextAsync()->GetResults()",
     "Clipboard::SetContent(",
     "data->SetText(ref new String(m_urlContextUrl.c_str()));",
     'L8(L"粘贴并前往", L"Paste and go")',

@@ -6542,7 +6542,9 @@ void MainPage::OnUrlPasteAndGo(Platform::Object^, RoutedEventArgs^)
 {
     if (m_urlContextFlyout) m_urlContextFlyout->Hide();
     Platform::String^ clipboardText = nullptr;
-    try { clipboardText = Windows::ApplicationModel::DataTransfer::Clipboard::GetContent()->Text; } catch (...) {}
+    try {
+        clipboardText = Windows::ApplicationModel::DataTransfer::Clipboard::GetContent()->GetTextAsync()->GetResults();
+    } catch (...) {}
     const std::wstring trimmed = AddressContextActions::TrimClipboardAddress(
         clipboardText ? std::wstring(clipboardText->Data()) : std::wstring());
     if (trimmed.empty()) {
