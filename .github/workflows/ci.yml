@@ -172,7 +172,7 @@ jobs:
         run: python3 -m unittest discover -s tests/release -p 'test_*.py'
 
   url-log:
-    name: URL 日志脱敏 / URL log redaction
+    name: 安全回归 / Security regressions
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -182,6 +182,8 @@ jobs:
           /tmp/test-url-log
       - name: Check cross-origin redirect credential guard
         run: python3 tests/network/check_redirect_credentials.py
+      - name: Check trusted error-page hardening
+        run: python3 tests/ui/check_error_page.py
 
   network-provenance:
     name: 网络运行期来源 / Network runtime provenance
