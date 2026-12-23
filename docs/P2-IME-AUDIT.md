@@ -57,3 +57,7 @@ On the same Lumia 950 build/configuration, run at least 30 repetitions per case 
 - Correct final selection/caret and preserved composition/undo.
 - Edited-range cost does not grow with total text length.
 - Real-device latency and redraw improvement are measured, not assumed.
+
+## Range-editing ABI branch
+
+`fix/p2-ime-range-editing` adds `WebCoreGetImeEditingState` and `WebCoreReplaceImeRange` for focused input/textarea fields. The replacement selects the exact UTF-16 range and executes WebCore's `insertText` editing command instead of assigning `.value`, so it can participate in beforeinput/input and undo. The legacy suffix API remains for compatibility. Harness routing, contenteditable mapping, target-build smoke tests, and device measurements remain follow-up work.
