@@ -179,6 +179,14 @@ jobs:
       - name: Check persistent and test signing paths
         run: python3 tests/release/check_signing.py
 
+  publish-tag:
+    name: 发布标签校验 / Publish tag resolver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check lightweight and annotated tag handling
+        run: python3 tests/release/check_publish_tag.py
+
   docs:
     name: 文档与模板 / Docs & templates
     runs-on: ubuntu-latest
