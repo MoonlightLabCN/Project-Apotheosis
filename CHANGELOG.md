@@ -5,6 +5,12 @@ Version numbers are the packaging counter the work was tested under on a
 Lumia 950 (Windows 10 Mobile 15254.603); the app manifest carries the
 project's own version.
 
+## 0.9.0.3 (2026-12-24) — Trusted error-page hardening
+
+- Escapes and bounds URL/error text inserted into the built-in error page.
+- Adds a restrictive CSP, viewport metadata, and light/dark colors with no remote resources.
+- Adds a structural regression check for trusted error-page hardening.
+
 ## 0.9.0.2 (2026-12-24) — Network security and log redaction
 
 - Cross-origin redirects no longer reapply Basic credentials extracted from the original URL.
