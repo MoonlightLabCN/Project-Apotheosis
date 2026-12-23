@@ -41,6 +41,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P2.0 runtime provenance | Implemented on isolated branch | `fix/p2-network-provenance` records source AppX and network DLL hashes/imports/`nghttp2` presence, packages the JSON, and adds a CI constraint check. |
 | P2.4 range ABI | Implemented on stacked branch | `fix/p2-ime-range-editing` (`3310090`, PR #14) adds synchronized selection/range editing APIs for input/textarea and passed CI run 51403565564. Harness routing, contenteditable mapping, and build/device validation remain. |
 | P1.4 stable tab IDs | Implemented on stacked branch | `fix/p1-tab-stable-ids` (`16cdb43`, PR #15) keys async snapshots and switcher callbacks by immutable tab id; version `0.9.0.5`. Transition cleanup, persistence/caps, and no-reload sessions remain. |
+| P1.4 transition cleanup | Implemented on stacked branch | `fix/p1-tab-transition-cleanup` (`427c36c`, PR #16) centralizes gesture/overlay/keyboard cleanup, snapshot capture, operation invalidation, watchdog/loading reset, and pending-navigation cancellation; CI run 51405017070 passed, version `0.9.0.6`. |
 
 ## Existing release/version inventory
 
