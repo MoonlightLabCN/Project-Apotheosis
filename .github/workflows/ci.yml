@@ -193,6 +193,14 @@ jobs:
       - name: Check trusted error-page hardening
         run: python3 tests/ui/check_error_page.py
 
+  ime-range:
+    name: IME range ABI / IME range editing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synchronized range-editing ABI
+        run: python3 tests/ime/check_range_editing.py
+
   docs:
     name: 文档与模板 / Docs & templates
     runs-on: ubuntu-latest
