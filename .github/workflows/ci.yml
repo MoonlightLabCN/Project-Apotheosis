@@ -163,6 +163,14 @@ jobs:
       - name: Check synchronized range-editing ABI
         run: python3 tests/ime/check_range_editing.py
 
+  tab-ids:
+    name: 标签稳定标识 / Stable tab identities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check stable tab identity coverage
+        run: python3 tests/ui/check_tab_ids.py
+
   url-log:
     name: 安全回归 / Security regressions
     runs-on: ubuntu-latest
