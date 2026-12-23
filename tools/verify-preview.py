@@ -101,7 +101,7 @@ def verify_metadata(directory: Path, version: str, commit: str) -> None:
     if not signing_file.is_file():
         raise VerificationError("signing-type.txt is missing")
     signing = signing_file.read_text(encoding="utf-8").strip()
-    if signing not in {"test", "persistent"}:
+    if signing not in {"test", "test-signed", "persistent"}:
         raise VerificationError(f"unknown signing type: {signing}")
 
 
