@@ -110,9 +110,9 @@ void MediaAudio::EnsureStarted()
         return;
     }
 
-    if (g_instance->m_creating || g_instance->m_failed) {
-        AudioLog("EnsureStarted: early-return (creating=" + std::to_string(g_instance->m_creating ? 1 : 0)
-                 + " failed=" + std::to_string(g_instance->m_failed ? 1 : 0) + ")");
+    if (g_instance->m_startupState.isCreating() || g_instance->m_failed) {
+        AudioLog("EnsureStarted: early-return (creating=" + std::to_string(g_instance->m_startupState.isCreating() ? 1 : 0)
+                  + " failed=" + std::to_string(g_instance->m_failed ? 1 : 0) + ")");
         return;
     }
 
@@ -152,12 +152,14 @@ void MediaAudio::Stop()
 
 bool MediaAudio::IsRunning()
 {
-    return g_instance && g_instance->m_graph && g_instance->m_inputNode;
+    return g_instance && g_instance->m_graph && g_instance->m_inputNode
+        && g_instance->m_outputNode && g_instance->m_startupState.isStarted();
 }
 
 void MediaAudio::StartGraphFor(int sampleRate, int channels)
 {
-    m_creating = true;
+    if (!m_startupState.beginCreation())
+        return;
     m_sampleRate = sampleRate;
     m_channels = channels;
 
@@ -248,14 +250,14 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
 
     MediaAudio^ self = this;
     create_task(AudioGraph::CreateAsync(settings)).then([self](task<CreateAudioGraphResult^> creation) {
-        if (self->m_graph || !self->m_creating) {
+        if (self->m_graph || !self->m_startupState.isCreating()) {
             // Stop() ran while the graph was being created: honour it, but still make sure
             // nothing is left running.
             CreateAudioGraphResult^ late = nullptr;
             try { late = creation.get(); } catch (...) { }
             if (late && late->Status == AudioGraphCreationStatus::Success && late->Graph)
                 late->Graph->Stop();
-            self->m_creating = false;
+            self->m_startupState.reset();
             return;
         }
 
@@ -266,7 +268,7 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
             // Most likely cause on this device: no audio endpoint, or the App Container
             // refused the activation. Recorded rather than thrown — <video> still plays.
             self->m_failed = true;
-            self->m_creating = false;
+            self->m_startupState.failStartup();
             AudioLog(std::string("StartGraphFor: CreateAsync FAILED status=")
                      + (result ? std::to_string(static_cast<int>(result->Status)) : std::string("exception"))
                      + " -> m_failed=true (no audio; <video> still plays)");
@@ -284,9 +286,9 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
         self->m_inputNode = self->m_graph->CreateFrameInputNode(format);
         if (!self->m_inputNode) {
             self->m_failed = true;
-            self->m_creating = false;
             self->m_graph->Stop();
             self->m_graph = nullptr;
+            self->m_startupState.failStartup();
             AudioLog("StartGraphFor: CreateFrameInputNode returned null -> m_failed=true");
             return;
         }
@@ -320,7 +322,7 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
                     // briefly unavailable). Clearing m_graph is what matters - leaving it
                     // set would make EnsureStarted's sameFormat check early-return forever,
                     // silently pinning the app to a graph that has no output.
-                    self->m_creating = false;
+                    self->m_startupState.reset();
                     AudioLog(std::string("StartGraphFor: CreateDeviceOutputNodeAsync FAILED status=")
                              + (outResult ? std::to_string(static_cast<int>(outResult->Status))
                                           : std::string("exception"))
@@ -335,19 +337,33 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
                     return;
                 }
                 self->m_outputNode = outResult->DeviceOutputNode;
+                self->m_startupState.markOutputReady();
                 try {
                     self->m_inputNode->AddOutgoingConnection(self->m_outputNode);
+                    self->m_startupState.markConnected();
                     AudioLog("StartGraphFor: input node CONNECTED to device output node");
                 } catch (...) {
-                    AudioLog("StartGraphFor: AddOutgoingConnection threw -> no sound");
+                    AudioLog("StartGraphFor: AddOutgoingConnection threw -> discarding unconnected graph (will retry)");
+                    self->Reset();
+                    self->m_startupState.failStartup();
+                    return;
+                }
+
+                // Defence in depth: the portable state machine must confirm both the
+                // output node and its connection before the graph is allowed to run.
+                if (!self->m_startupState.canStart()) {
+                    AudioLog("StartGraphFor: startup state not ready -> discarding graph (will retry)");
+                    self->Reset();
+                    self->m_startupState.failStartup();
+                    return;
                 }
 
                 self->m_graph->Start();
+                self->m_startupState.markStarted();
                 self->m_quanta = 0;
                 self->m_underruns = 0;
                 self->m_lastNonEmptyQuantum = GetTickCount64();   // idle-stop reference point
                 self->m_uiDispatcher = Windows::ApplicationModel::Core::CoreApplication::MainView->Dispatcher;
-                self->m_creating = false;
                 AudioLog("StartGraphFor: graph STARTED (quantum handler hooked)");
             });
     });
@@ -483,7 +499,7 @@ void MediaAudio::Reset()
 
     m_sampleRate = 0;
     m_channels = 0;
-    m_creating = false;
+    m_startupState.reset();
     // Apotheosis (media, 2026-10-21): clear the idle-stop state with the graph. Device log
     // showed the pair "posting Stop()" then "executing deferred Stop()" TWICE in a row
     // (23:13:27 and again 23:13:52): the handler could run once more between the post and
