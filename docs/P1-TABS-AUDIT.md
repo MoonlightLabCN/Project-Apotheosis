@@ -71,3 +71,5 @@ Stages A+B can truthfully deliver practical managed tabs with recovery while doc
 ## Stable identity branch
 
 `fix/p1-tab-stable-ids` assigns every tab an immutable id and uses that id for asynchronous snapshot delivery and tab-switcher callbacks. This prevents a late snapshot or click from affecting a different tab after a close/reorder shifts vector indices. It does not change the single-hot-Page reload model; transition cleanup, persistence, caps, and no-reload sessions remain follow-up work.
+
+`fix/p1-tab-transition-cleanup` centralizes gesture termination, overlay/keyboard dismissal, optional snapshot capture, operation invalidation, watchdog reset, loading reset, and pending-first-navigation cancellation. New-tab, window.open, restore/switch, and last-tab close paths use the same helper.
