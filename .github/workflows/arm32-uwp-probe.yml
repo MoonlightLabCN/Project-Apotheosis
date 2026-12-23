@@ -3,6 +3,12 @@ name: ARM32 UWP runner experiment
 on:
   push:
     branches: [dev/apotheosis-mobilecore-preview]
+    paths:
+      - '.github/workflows/arm32-uwp-probe.yml'
+      - 'harness/**'
+      - 'port/resolve-arm32-toolchain.ps1'
+      - 'port/gen-xaml-codebehind.ps1'
+      - 'tests/psl/**'
 
 permissions:
   contents: read
