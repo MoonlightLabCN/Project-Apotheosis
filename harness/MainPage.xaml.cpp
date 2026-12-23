@@ -9,6 +9,7 @@
 #include "GpuProbe.h"
 #include "MediaAudio.h"     // Apotheosis (media-mf): 媒体音频设备(AudioGraph,UI 线程)
 #include "UrlLog.h"
+#include "AddressBarModel.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -675,23 +676,9 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
 
 static Platform::String^ NormalizeUrl(Platform::String^ raw)
 {
-    std::wstring s = raw ? std::wstring(raw->Data()) : L"";
-    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
-    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
-    if (s.empty())
-        return ref new String(L"about:home");
-    // 含空格或没有点且不像域名 → 当作搜索词交给默认搜索引擎(g_searchPrefix，设置里选)。
-    bool looksUrl = (s.find(L"://") != std::wstring::npos) || (s.find(L'.') != std::wstring::npos && s.find(L' ') == std::wstring::npos);
-    if (s.rfind(L"about:", 0) == 0)
-        return ref new String(s.c_str());
-    if (!looksUrl) {
-        std::wstring q;
-        for (wchar_t c : s) { if (c == L' ') q += L"%20"; else q += c; }
-        return ref new String((g_searchPrefix + q).c_str());
-    }
-    if (s.find(L"://") == std::wstring::npos)
-        s = L"https://" + s;
-    return ref new String(s.c_str());
+    const std::wstring normalized = AddressBar::Normalize(
+        raw ? std::wstring(raw->Data()) : std::wstring(), g_searchPrefix);
+    return ref new String(normalized.c_str());
 }
 
 // ===== 单一引擎线程:WebCore/JSC 严格单线程,所有引擎调用串行其上 =====
