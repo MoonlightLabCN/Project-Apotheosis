@@ -93,3 +93,5 @@ After the exact P0 baseline succeeds and its `0.9.0.1` preview is verified, inte
 9. PR #19 — home search entry and dark theme (`0.9.0.8`).
 
 PRs #12 and #13 may swap. PRs #9 → #10 → #14 → #15 → #16 are a hard ancestry chain. A disposable-clone simulation of the full sequence passed all host/structural checks and preserved byte-identical ABI headers. Known textual conflicts are limited to `.github/workflows/ci.yml`, `docs/DEVELOPMENT-STATUS.md`, and `docs/P2-NETWORK-AUDIT.md`; preserve the current dev ledger/jobs and union the network audit sections.
+
+Do not change the full-workflow cache-key expressions before the cache-backed P0 rerun. The current baseline run will save its completed WebKit cache under the existing key; changing the expression first would force another clean compile.
