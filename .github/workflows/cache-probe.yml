@@ -1,0 +1,44 @@
+name: P0 cache probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  APO_WEBKIT_COMMIT: 5220e80b97a253c60ed899361654142ab5021998
+  APO_VCPKG_COMMIT: f49ff4268a1b0c6e7033d414944391841dbc0fc7
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Apotheosis
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: webkit-cache
+        with:
+          path: |
+            Apotheosis/WebKit
+            Apotheosis/build-clang-gpu
+          key: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
+      - name: Inspect restored cache
+        shell: pwsh
+        working-directory: Apotheosis
+        env:
+          APO_WEBKIT_COMMIT: 5220e80b97a253c60ed899361654142ab5021998
+          APO_VCPKG_COMMIT: f49ff4268a1b0c6e7033d414944391841dbc0fc7
+          APO_CACHE_KEY: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
+        run: |
+          Write-Host "cache-hit=${{ steps.webkit-cache.outputs.cache-hit }}"
+          Write-Host "expected-key=$env:APO_CACHE_KEY"
+          $stamp = 'build-clang-gpu/apotheosis-cache-key.txt'
+          if (Test-Path $stamp -PathType Leaf) { Write-Host "stamp=$((Get-Content $stamp -Raw).Trim())" } else { Write-Host 'stamp=MISSING' }
+          foreach ($path in 'compile_commands.json', 'build.ninja', 'lib/bmalloc.lib', 'lib/WTF.lib', 'lib/JavaScriptCore.lib', 'lib/PAL.lib', 'lib/WebCore.lib') {
+            Write-Host "$path=$(Test-Path "build-clang-gpu/$path" -PathType Leaf)"
+          }
+          if (Test-Path build-clang-gpu/lib) { Get-ChildItem build-clang-gpu/lib -Filter *.lib | Select-Object Name,Length | Format-Table -AutoSize }
