@@ -5,6 +5,12 @@ Version numbers are the packaging counter the work was tested under on a
 Lumia 950 (Windows 10 Mobile 15254.603); the app manifest carries the
 project's own version.
 
+## 0.9.0.2 (2026-12-24) — Network security and log redaction
+
+- Cross-origin redirects no longer reapply Basic credentials extracted from the original URL.
+- Network, performance, stage, and memory logs retain only the URL host/authority, excluding userinfo, query strings, and fragments.
+- Added host regression tests for URL redaction and a structural check for the redirect credential guard.
+
 ## 0.9.0.1 (2026-12-24) — P0 reproducible ARM32 preview pipeline
 
 ### Build and release

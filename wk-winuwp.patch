@@ -14514,7 +14514,7 @@ index ebbc2e4ab7..173d44ff76 100644
      client()->didReceiveResponseAsync(this, WTF::move(response), WTF::move(completionHandler));
  }
  
-@@ -309,7 +351,484 @@ void ResourceHandle::setDefersLoading(bool defers)
+@@ -309,7 +351,486 @@ void ResourceHandle::setDefersLoading(bool defers)
      platformSetDefersLoading(defers);
  }
  
@@ -14897,7 +14897,7 @@ index ebbc2e4ab7..173d44ff76 100644
 +    // — which the client may modify, or null out to abort the load.
 +    ResourceResponse redirectResponse = d->m_curlResponse;
 +    client()->willSendRequestAsync(this, WTF::move(newRequest), WTF::move(redirectResponse),
-+        [this, protectedThis = Ref { *this }](ResourceRequest&& continueRequest) {
++        [this, isCrossOrigin, protectedThis = Ref { *this }](ResourceRequest&& continueRequest) {
 +            // Apotheosis: this handle can be cancel()led while the redirect
 +            // policy check is pending (e.g. the driver tears the load down
 +            // on a navigation click). protectedThis keeps ResourceHandle
@@ -14941,7 +14941,9 @@ index ebbc2e4ab7..173d44ff76 100644
 +            d->m_curlRequest = CurlRequest::create(continueRequest, *d->m_curlDelegate,
 +                CurlRequest::CaptureNetworkLoadMetrics::Basic);
 +
-+            if (!d->m_user.isEmpty() || !d->m_password.isEmpty()) {
++            // Apotheosis: URL credentials belong only to the origin that supplied them.
++            // Reusing them after a cross-origin redirect would leak Basic auth credentials.
++            if (!isCrossOrigin && (!d->m_user.isEmpty() || !d->m_password.isEmpty())) {
 +                d->m_curlRequest->setUserPass(d->m_user, d->m_password);
 +                d->m_curlRequest->setAuthenticationScheme(ProtectionSpace::AuthenticationScheme::HTTPBasic);
 +            }

@@ -8,6 +8,7 @@
 #include "GpuInitGuard.h"   // Apotheosis: SEH 壳包 WebCoreGpuInit(老驱动初始化崩溃 → 错误码)
 #include "GpuProbe.h"
 #include "MediaAudio.h"     // Apotheosis (media-mf): 媒体音频设备(AudioGraph,UI 线程)
+#include "UrlLog.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -575,6 +576,7 @@ static std::string HtmlEscape(const std::string& s)
     }
     return out;
 }
+
 static std::string HostOfU8(const std::string& u)
 {
     size_t p = u.find("://");
@@ -2556,6 +2558,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
     m_navigationCancelled = cancelled;
     WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq, cancelled, savedViewport]() {
         if (cancelled->load(std::memory_order_relaxed)) return;
+        const std::string logUrl = Apotheosis::UrlHostForLog(surl);
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         // Apotheosis (crash fix, 0.1.9.49): read the viewport ONCE, here, and use that one pair for
         //   every engine call below and for the present. kW/kH move on the UI thread, so reading
@@ -2577,14 +2580,14 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                 loadOk = (rc == 0);
                 title = W8(L"主页", L"Home");
             } else {
-                WriteStage(("before-load " + surl).c_str());
-                WriteMemLog("before-load url=" + surl + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
+                WriteStage(("before-load " + logUrl).c_str());
+                WriteMemLog("before-load url=" + logUrl + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
                 int netRc = WebCoreSessionLoadInterruptible(surl.c_str(), ew, eh, rgba->data(),
                     IsNavigationCancelled, cancelled.get());
                 if (cancelled->load(std::memory_order_relaxed)) return;
                 // Apotheosis (M4): peak right after the load, still before title/diag/compositing
                 // queries — if the OS kills us in those, mem.txt already carries the number.
-                WriteMemLog("mem-loading url=" + surl + " " + MemSnapshot());
+                WriteMemLog("mem-loading url=" + logUrl + " " + MemSnapshot());
                 char t[512] = ""; WebCoreGetTitle(t, sizeof t);
                 char diag[4096] = ""; WebCoreGetDiag(diag, sizeof diag);
                 char err[512] = ""; WebCoreGetLastError(err, sizeof err);   // curl 错误码+描述(失败时)
@@ -2592,10 +2595,10 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                     try { comp = WebCoreEnableCompositing(); } catch (...) {}
                 }
                 // 失败原因也写进 stage.txt(原来只进错误页,拉不到)→ 远程诊断"加载失败"必看。
-                WriteStage(("after-load url=" + surl + " rc=" + std::to_string(netRc)
+                WriteStage(("after-load url=" + logUrl + " rc=" + std::to_string(netRc)
                             + " compositing=" + std::to_string(comp)
                             + "\nERR: " + err + "\ndiag: " + diag).c_str());
-                WriteMemLog("after-load url=" + surl + " rc=" + std::to_string(netRc)
+                WriteMemLog("after-load url=" + logUrl + " rc=" + std::to_string(netRc)
                             + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
                 SampleMemoryPressure();   // Apotheosis: a load is where the level actually moves
                 if (netRc == 0) {
@@ -3574,7 +3577,7 @@ void MainPage::ApplyPerfLogSetting()
 // 每次成功/失败的导航写一行:时间 URL 结果 + 引擎最近一次 nav 的阶段摘要。引擎线程取数,引擎线程写。
 void MainPage::LogBrowsePerf(const std::wstring& url, bool loadOk)
 {
-    std::string u = WideToUtf8(url);
+    std::string u = Apotheosis::UrlHostForLog(WideToUtf8(url));
     WebEngine::instance().post([u, loadOk]() {
         try {
             char perf[512];
