@@ -162,7 +162,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Compile and run address normalization tests
         run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/shell/test_address_normalize.cpp -o /tmp/test-address-normalize
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_address_normalize.cpp -o /tmp/test-address-normalize
           /tmp/test-address-normalize
 
   ime-range:
