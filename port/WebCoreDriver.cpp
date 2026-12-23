@@ -310,6 +310,7 @@ unsigned wkWinUWPTexmapVisibleHoles();
 #include <WebCore/RenderView.h>             // view->renderView()->compositor()
 #include <WebCore/RenderLayerCompositor.h>  // compositor().frameViewDidScroll()(同步 TextureMapper 路径滚动)
 #include <memory>                           // std::unique_ptr
+#include "GpuPresentFallback.h"             // checked present result + latched software fallback
 
 // Installs the PlatformStrategies singleton (loader strategy = WebResourceLoadScheduler).
 // Defined in port/PortPlatformStrategies.cpp. Idempotent.
@@ -696,6 +697,11 @@ static std::vector<uint8_t> g_caBytes;  // CA 根证书字节副本,供 WebCoreD
 // 严格 gate 开合成的两个开关 + PortChromeClient——GPU 未起时走纯软件 cairo(老设备/未起 GPU 的
 // 通用稳定底座,零回归)。无条件开合成是 0.1.7.1 真机闪退的根因。
 static bool g_gpuActive = false;
+// Apotheosis: a direct-present failure disables GPU painting immediately. This
+// is deliberately independent of the still-live GL objects: no later frame may
+// call makeContextCurrent/swapBuffers until WebCoreGpuInit recovers the context.
+static GpuPresentLatch g_gpuPresentFallback;
+static WebCorePaintPath g_lastPaintPath = WEBCORE_PAINT_PATH_NONE;
 // M2 GPU 状态(只在唯一引擎线程访问;WebCoreGpuInit 建,故意不析构=随进程存活,避免退出时跨线程 eglDestroy)。
 static WebCore::GLContext* g_glContext = nullptr;
 static WebCore::TextureMapper* g_textureMapper = nullptr;
@@ -3295,13 +3301,11 @@ static void gpuPaintTree(WebCore::GraphicsLayerTextureMapper& glRoot)
     glRoot.layer().paint(*g_textureMapper);
 }
 
-// 直呈现:把图层树合成进默认帧缓冲(GpuInit 绑的窗口表面)并 eglSwapBuffers。返回 kOK / 负错误码。
-static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::GraphicsLayer& root)
+// Apotheosis: paint the direct-present frame. The portable present runner owns
+// makeContextCurrent, the post-paint GL check, and the checked swapBuffers call.
+static void gpuPresentPaint(WebCore::LocalFrameView& view, int w, int h, WebCore::GraphicsLayer& root)
 {
     using namespace WebCore;
-    if (!g_glContext || !g_textureMapper)
-        return kErrNoView;
-    g_glContext->makeContextCurrent();
     auto& glRoot = static_cast<GraphicsLayerTextureMapper&>(root);
     gpuPrepare(view, glRoot);
 
@@ -3395,11 +3399,52 @@ static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::Grap
             }
         }
     }
-    {
-        PerfPhase perfSwap(&g_perfCur.swap);        // M4: eglSwapBuffers → SwapChainPanel
-        g_glContext->swapBuffers();
+}
+
+struct DriverGlContext {
+    GLContext* context;
+    unsigned glError() { return static_cast<unsigned>(::glGetError()); }
+    bool makeContextCurrent() { return context->makeContextCurrent(); }
+    bool swapBuffers() { return context->swapBuffers(); }
+};
+
+// 直呈现:把图层树合成进默认帧缓冲(GpuInit 绑的窗口表面)并 eglSwapBuffers。返回 kOK / 负错误码。
+static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::GraphicsLayer& root)
+{
+    using namespace WebCore;
+    if (!g_glContext || !g_textureMapper)
+        return kErrNoView;
+    DriverGlContext gl { g_glContext };
+    const GpuPresentResult result = runGpuPresent(g_gpuPresentFallback, gl, [&] {
+        gpuPresentPaint(view, w, h, root);
+    });
+    if (result.path != WEBCORE_PAINT_PATH_GPU_PRESENT) {
+        WriteStage("gpu-present-fallback: software latched until context recovery");
+        g_gpuActive = false;
+        WebCorePort::setCompositingPathActive(false);
     }
-    return kOK;
+    return result.status;
+}
+
+static int paintToRGBASoftware(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut);
+
+// Paint a direct-present frame and, on failure, fill the caller's RGBA buffer in
+// the same engine-thread call. A failed swap is never reported as a GPU success.
+static GpuPresentResult gpuPresentOrSoftware(WebCore::LocalFrameView& view, int w, int h,
+                                              WebCore::GraphicsLayer& root, uint8_t* outRGBA,
+                                              int& nonWhiteOut)
+{
+    DriverGlContext gl { g_glContext };
+    GpuPresentResult result = presentWithSoftwareFallback(
+        g_gpuPresentFallback, gl,
+        [&] { gpuPresentPaint(view, w, h, root); },
+        [&] { return paintToRGBASoftware(view, w, h, outRGBA, nonWhiteOut); });
+    if (result.path != WEBCORE_PAINT_PATH_GPU_PRESENT) {
+        WriteStage("gpu-present-fallback: software latched until context recovery");
+        g_gpuActive = false;
+        WebCorePort::setCompositingPathActive(false);
+    }
+    return result;
 }
 
 // Apotheosis (threaded raster): call right after a composite. A replay that
@@ -3477,36 +3522,10 @@ static void rasterCompletedOnWorker()
 
 // view->paint → Cairo ARGB32 → 调用方 RGBA8888 缓冲(B<->R 交换 + 去预乘)。统计非白像素数。
 // 同时供一次性 WebCoreLoadUrl 与会话各入口复用(单一绘制实现)。
-static int paintToRGBA(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut)
+static int paintToRGBASoftware(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut)
 {
     using namespace WebCore;
     nonWhiteOut = 0;
-
-    // M2:GPU 已起且本次绘制的正是当前会话的 view(其图层树已建)→ 经 TextureMapper 合成 + 离屏 readback
-    //   出像素,替代下面的 cairo 软件绘制。任一前提不满足(主页/一次性渲染无 session/无图层树)或合成失败
-    //   → 落回 cairo(软件兜底,零回归)。view 匹配检查防止用旧会话图层树画无关 view。
-    if (g_gpuActive && g_textureMapper && g_session && g_session->chrome
-        && g_session->mainFrame && g_session->mainFrame->view() == &view) {
-        if (WebCore::GraphicsLayer* root = g_session->chrome->rootLayer()) {
-            // 直呈现模式(GpuInit 收到窗口表面):合成直接 swapBuffers 到可见 SwapChainPanel,省掉 readback+blit
-            //   两次 3MB 拷贝(冲 60fps)。outRGBA 不填(调用方据 g_directPresent 跳过 BlitToBitmap)。
-            if (g_gpuPresentMode) {
-                if (gpuPresent(view, w, h, *root) == kOK) {
-                    // 直呈现没有像素可算哈希 → 用"引擎请求过重绘(triggerRenderingUpdate)/合成动画在跑"当帧
-                    // 变化信号混进哈希。否则 g_lastFrameHash 恒不变:实时循环 ~8s 误判静止停帧(GPU 模式下
-                    // 动画冻结),ForwardClickToEngine 的 changed 检测也恒 false(模态关闭被误判成死点击 →
-                    // 链接表兜底误导航)。takeNeedsPresent 此前无人消费,在此消费正好。
-                    if (g_session->chrome->takeNeedsPresent() || g_gpuAnimating)
-                        ++g_lastFrameHash;
-                    notePendingRasterTiles();   // after takeNeedsPresent(), so it is not consumed again
-                    return kOK;
-                }
-            } else if (gpuCompositeReadback(view, w, h, *root, outRGBA, nonWhiteOut) == kOK) {
-                notePendingRasterTiles();
-                return kOK;
-            }
-        }
-    }
 
     // 走到这=本帧不经 GPU 合成(GPU 未起/无图层树/合成失败)。滚动快路径标志只对"紧接着的那次 GPU 合成"
     // 有意义,这里必须清掉,否则残留到下一次真 GPU 合成(如点击后)会错误跳过 forceDirtyTree → 停留旧内容。
@@ -3586,6 +3605,48 @@ static int paintToRGBA(WebCore::LocalFrameView& view, int w, int h, uint8_t* out
     nonWhiteOut = nonWhite;
     g_lastFrameHash = hash;
     return kOK;
+}
+
+static int paintToRGBA(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut)
+{
+    using namespace WebCore;
+    g_lastPaintPath = WEBCORE_PAINT_PATH_NONE;
+
+    // A successful GPU init still has to prove that this frame can make its
+    // context current and swap. On failure the checked result latches software
+    // mode and the SAME call fills rgba, so the host never queues a second frame
+    // merely to recover the pixels the failed present did not publish.
+    if (g_gpuActive && g_gpuPresentMode && g_textureMapper && g_session && g_session->chrome
+        && g_session->mainFrame && g_session->mainFrame->view() == &view) {
+        if (WebCore::GraphicsLayer* root = g_session->chrome->rootLayer()) {
+            const GpuPresentResult result = gpuPresentOrSoftware(view, w, h, *root, outRGBA, nonWhiteOut);
+            g_lastPaintPath = result.path;
+            if (result.path == WEBCORE_PAINT_PATH_GPU_PRESENT) {
+                // Direct present has no pixels to hash. Keep the existing
+                // invalidation/animation signal so the live loop does not idle.
+                if (g_session->chrome->takeNeedsPresent() || g_gpuAnimating)
+                    ++g_lastFrameHash;
+                notePendingRasterTiles();
+            }
+            return result.status;
+        }
+    }
+
+    // Offscreen readback remains a GPU paint path, but is not a screen present.
+    if (g_gpuActive && !g_gpuPresentMode && g_textureMapper && g_session && g_session->chrome
+        && g_session->mainFrame && g_session->mainFrame->view() == &view) {
+        if (WebCore::GraphicsLayer* root = g_session->chrome->rootLayer()) {
+            if (gpuCompositeReadback(view, w, h, *root, outRGBA, nonWhiteOut) == kOK) {
+                notePendingRasterTiles();
+                g_lastPaintPath = WEBCORE_PAINT_PATH_GPU_READBACK;
+                return kOK;
+            }
+        }
+    }
+
+    const int status = paintToRGBASoftware(view, w, h, outRGBA, nonWhiteOut);
+    g_lastPaintPath = status == kOK ? WEBCORE_PAINT_PATH_SOFTWARE : WEBCORE_PAINT_PATH_NONE;
+    return status;
 }
 
 static int evalJS(WebCore::LocalFrame& frame, const char* script, char* out, int len);   // defined below; the diag probes use it
@@ -7478,9 +7539,14 @@ void WebCorePreconnect(const char* url)
 
 int WebCoreEnableCompositing()
 {
-    if (!g_session || !g_session->chrome)
+    if (!g_gpuActive || !g_session || !g_session->chrome)
         return 0;
     return g_session->chrome->rootLayer() != nullptr ? 1 : 0;
+}
+
+int WebCoreGetLastPaintPath()
+{
+    return static_cast<int>(g_lastPaintPath);
 }
 
 // M2:初始化 GPU 合成呈现。引擎线程调一次。
@@ -7519,6 +7585,8 @@ int WebCoreGpuInit(void* nativeWindow, int w, int h)
     g_gpuH = h;
     g_gpuPresentMode = (nativeWindow != nullptr);   // 有窗口表面 → 直呈现;否则离屏 readback
     g_gpuActive = true;
+    g_gpuPresentFallback.reset();                    // explicit context recovery clears a prior present latch
+    g_lastPaintPath = WEBCORE_PAINT_PATH_NONE;
     // Apotheosis (0.2.5.17): a session that was built on the software fallback already has a
     // PortChromeClient (it is installed unconditionally now, for its pickers and dialogs), but
     // that client's compositing hooks were inert. Arm them here so a GPU init that lands on a
@@ -7533,14 +7601,18 @@ int WebCoreGpuInit(void* nativeWindow, int w, int h)
 int WebCoreComposite()
 {
     using namespace WebCore;
-    if (!g_gpuActive || !g_session || !g_session->page || !g_session->chrome)
+    if (!g_gpuActive)
+        return g_gpuPresentFallback.canAttempt() ? kErrNoSession : kGpuErrUnavailable;
+    if (!g_session || !g_session->page || !g_session->chrome)
         return kErrNoSession;
     RefPtr<LocalFrame> lf = g_session->page->localMainFrame();
     RefPtr<LocalFrameView> view = lf ? lf->view() : nullptr;
     GraphicsLayer* root = g_session->chrome->rootLayer();
     if (!view || !root)
         return kErrNoView;
-    return gpuPresent(*view, g_gpuW, g_gpuH, *root);
+    const int status = gpuPresent(*view, g_gpuW, g_gpuH, *root);
+    g_lastPaintPath = status == kOK ? WEBCORE_PAINT_PATH_GPU_PRESENT : WEBCORE_PAINT_PATH_SOFTWARE;
+    return status;
 }
 
 // M2(离屏验证):把当前会话图层树经 TextureMapper 合成到离屏纹理,readback 出 RGBA 到 outRGBA(>= w*h*4)。
@@ -7549,7 +7621,9 @@ int WebCoreComposite()
 int WebCoreCompositeReadback(uint8_t* outRGBA)
 {
     using namespace WebCore;
-    if (!g_gpuActive || !g_session || !g_session->page || !g_session->chrome)
+    if (!g_gpuActive)
+        return g_gpuPresentFallback.canAttempt() ? kErrNoSession : kGpuErrUnavailable;
+    if (!g_session || !g_session->page || !g_session->chrome)
         return kErrNoSession;
     if (!outRGBA)
         return kErrBadArgs;
@@ -7559,7 +7633,9 @@ int WebCoreCompositeReadback(uint8_t* outRGBA)
     if (!view || !root)
         return kErrNoView;
     int nonWhite = 0;
-    return gpuCompositeReadback(*view, g_gpuW, g_gpuH, *root, outRGBA, nonWhite);
+    const int status = gpuCompositeReadback(*view, g_gpuW, g_gpuH, *root, outRGBA, nonWhite);
+    g_lastPaintPath = status == kOK ? WEBCORE_PAINT_PATH_GPU_READBACK : WEBCORE_PAINT_PATH_SOFTWARE;
+    return status;
 }
 
 // M2 调试:运行时设离屏 readback 的翻转(找正确朝向用)。flipH/flipV 非0=反转列/行。

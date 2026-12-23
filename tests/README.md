@@ -52,6 +52,22 @@ file clients synchronously re-enter `enqueueAlert()`/`takeNextUIRequest()` from
 watchdog turns a regression into a deadlock with a failing exit instead of a hung
 CI job. These tests do not measure device event dispatch or UI latency.
 
+## `gpu/` — host GPU-present fallback tests (x64, seconds)
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Werror -I port tests/gpu/test_present_fallback.cpp -o /tmp/test-gpu-present-fallback
+/tmp/test-gpu-present-fallback
+python3 tests/gpu/check_present_wiring.py
+```
+
+The portable `port/GpuPresentFallback.h` policy is exercised with fake GL
+make-current, paint-error, and swap failures. Tests verify the checked error,
+complete RGBA software fallback in the same call, host GPU-to-software display
+switch, no per-frame GL retry storm, and re-arming only after explicit context
+recovery. The wiring check keeps both C ABI headers synchronized and prevents the
+host from inferring the display surface from a stale queued GPU mode. Real
+ANGLE/SwapChainPanel behavior still requires the Lumia device tests.
+
 ## `web-platform/` — device browser tests (real device, manual)
 
 ```bash

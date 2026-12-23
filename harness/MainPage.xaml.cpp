@@ -1294,6 +1294,16 @@ static std::shared_ptr<std::vector<uint8_t>> AcquireEngineBuffer(bool present)
     return std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
 }
 
+// Once a frame has fallen back, its RGBA is about to be read on the UI thread.
+// Never hand the next queued frame the shared direct-present buffer, even if its
+// caller captured m_gpuPresent=true before the fallback result reached the UI.
+static std::shared_ptr<std::vector<uint8_t>> AcquireEngineBufferForFrame(bool present)
+{
+    if (present && WebCoreGetLastPaintPath() == WEBCORE_PAINT_PATH_SOFTWARE)
+        present = false;
+    return AcquireEngineBuffer(present);
+}
+
 // ============================================================================
 MainPage::MainPage()
 {
@@ -2832,12 +2842,13 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
 
         DrainUIRequests(disp, self, mySeq);   // 0.1.9:页面加载期间脚本也可能弹 alert / 开文件选择
 
+        const int paintPath = WebCoreGetLastPaintPath();
         auto titleCopy = std::make_shared<std::wstring>(title);
         auto finalUrlCopy = std::make_shared<std::wstring>(finalUrl);
         bool ok = (rc == 0);   // 渲染是否成功(决定是否贴图)
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, contentHandled, restoredScale, comp, links, staticHtml, mySeq, cancelled]() {
+                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, contentHandled, restoredScale, paintPath, links, staticHtml, mySeq, cancelled]() {
                     MainPage^ s = self.Get();
                     if (!s) return;
                     if (s->m_opSeq != mySeq || cancelled->load(std::memory_order_relaxed)) return;
@@ -2868,15 +2879,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
                         //   dispatcher 重建/缩放交换链,按作者的线程约定那条路会 std::terminate(真机上
                         //   开第二个标签即崩)。改用 Opacity=0 隐藏 —— 面板留在树里、尺寸不变、不绘制,
                         //   下层 RenderImage 直接透出来(GpuPanel 本来就 IsHitTestVisible=False,不挡点击)。
-                        if (s->m_gpuOn && (sessionActive && comp != 0) != s->m_gpuPresent) {
-                            bool present = (sessionActive && comp != 0);
-                            s->m_gpuPresent = present;
-                            g_directPresent.store(present);
-                            s->GpuPanel->Opacity = present ? 1.0 : 0.0;
-                            s->GpuPanel->IsHitTestVisible = false;
-                            s->RenderImage->Visibility = present
-                                ? Windows::UI::Xaml::Visibility::Collapsed : Windows::UI::Xaml::Visibility::Visible;
-                        }
+                        s->ApplyPaintPath(paintPath);
                         s->PresentSoftwareFrame(rgba, ew, eh);
                         s->m_pageLinks = *links;   // 存当前页链接表供点击命中
                     }
@@ -3446,6 +3449,7 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                     IsNavigationCancelled, cancelled.get());
         } catch (...) { rc = -1000; }
         if (IsNavigationCancelled(cancelled.get())) return;
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         // Apotheosis (crash fix, 0.1.9.49): the viewport this frame was rendered at, read next to
         //   the call that produced it - see PresentSoftwareFrame.
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
@@ -3477,11 +3481,12 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
         auto titleW = std::make_shared<std::wstring>(title);
         auto navW = std::make_shared<std::wstring>(navUrl);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         bool changedCopy = changed;
         int ctxRcCopy = ctxRc;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, changedCopy, inputKind, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress, cancelled]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, paintPathCopy, changedCopy, inputKind, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress, cancelled]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     if (s->m_opSeq != mySeq || IsNavigationCancelled(cancelled.get())) {
                         // Apotheosis (review fix, 0.1.9.48): the hold this answer belongs to is over,
@@ -3524,7 +3529,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                             // Apply the selected-word frame without changing the page's URL or title.
                             s->SetLoading(false);
                             s->TitleText->Text = ref new String(s->m_currentTitle.empty() ? L"EdgeHTML Reborn" : s->m_currentTitle.c_str());
-                            if (rcCopy == 0) s->PresentSoftwareFrame(rgba, fw, fh);
+                            if (rcCopy == 0) {
+                                s->ApplyPaintPath(paintPathCopy);
+                                s->PresentSoftwareFrame(rgba, fw, fh);
+                            }
                             if (s->LinkMenu) s->ShowContextMenu(false);
                             return;
                         }
@@ -3538,6 +3546,7 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                             s->SetLoading(false);
                             s->NavigateTo(ref new String(linkHit->c_str()), true);
                         } else {
+                            s->ApplyPaintPath(paintPathCopy);
                             s->ApplyEngineFrame(rgba, fw, fh, title, navUrl, links);
                             s->SetLoading(false);
                             // 未导航(in-page):点中可编辑元素则唤起键盘,否则收起。导航了则收起。
@@ -3561,6 +3570,28 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                 }));
         } catch (...) {}
     });
+}
+
+// Apotheosis: the engine is authoritative about the path that produced a frame.
+// In particular, a failed make-current/swap still returns a complete Cairo frame;
+// switching here before PresentSoftwareFrame makes that fallback visible instead
+// of dropping it under an opaque GpuPanel.
+bool MainPage::ApplyPaintPath(int paintPath)
+{
+    if (paintPath == WEBCORE_PAINT_PATH_NONE)
+        return false;
+    const bool present = paintPath == WEBCORE_PAINT_PATH_GPU_PRESENT;
+    const bool changed = present != m_gpuPresent;
+    m_gpuPresent = present;
+    g_directPresent.store(present);
+    if (GpuPanel) {
+        GpuPanel->Opacity = present ? 1.0 : 0.0;
+        GpuPanel->IsHitTestVisible = false;
+    }
+    if (RenderImage)
+        RenderImage->Visibility = present
+            ? Windows::UI::Xaml::Visibility::Collapsed : Windows::UI::Xaml::Visibility::Visible;
+    return changed;
 }
 
 // 软件模式:把引擎 RGBA 帧贴上 RenderImage。WriteableBitmap 双缓冲复用 —— 原来每帧 ref new 一块
@@ -3653,6 +3684,7 @@ void MainPage::EngineScroll(int dy)
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         try { rc = WebCoreScrollBy(0, dy, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
         if (rc == 0) {
@@ -3666,15 +3698,17 @@ void MainPage::EngineScroll(int dy)
             }
         }
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, links, rcCopy, mySeq]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, links, rcCopy, paintPathCopy, mySeq]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     if (s->m_opSeq != mySeq) return;   // 已被取代/看门狗复位,丢弃迟到回调
                     s->m_interacting = false;
                     if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
                     s->SetLoading(false);
                     if (rcCopy == 0) {
+                        s->ApplyPaintPath(paintPathCopy);
                         s->PresentSoftwareFrame(rgba, fw, fh);
                         s->m_pageLinks = *links;
                         s->m_lastFrameHash = 0;
@@ -3864,9 +3898,10 @@ void MainPage::PumpScroll()
     // ★ 提速:滚动期间不再每帧跨 FFI 拷贝链接表(引擎侧也跳过了 extractLinks),present 模式连 WriteableBitmap
     //   都不建(引擎已直呈现到 GpuPanel,BlitToBitmap 本就空转)。链接表在滚动停止后由 SyncLinksAfterScroll 一次性补。
     WebEngine::instance().post([disp, self, dx, dy, mySeq, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try { rc = WebCoreScrollBy(dx, dy, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         // Apotheosis: read back where the engine ended up, in the same engine-thread hop that just
         // scrolled and presented. The engine clamps at the document edges, so what it actually
@@ -3881,12 +3916,14 @@ void MainPage::PumpScroll()
             haveState = (src == 0);
         }
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, mySeq, present, dx, dy, sx, sy, cw, ch, vw, vh, haveState]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, mySeq, dx, dy, sx, sy, cw, ch, vw, vh, haveState]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) { s->m_scrollBusy = false; s->m_scrollAccum = 0; s->m_scrollAccumX = 0; return; }   // 被导航/点击取代,丢弃迟到帧+全部残留位移
                 if (rcCopy == 0) {
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                     if (haveState) { s->m_contentW = cw; s->m_contentH = ch; s->m_viewW = vw; s->m_viewH = vh; }
                     s->EngineScrollFrameApplied(sx, sy, haveState, dx, dy);
@@ -3932,7 +3969,7 @@ void MainPage::PumpNestedScroll()
         // Apotheosis: acquire the buffer up front (same as PumpScroll) — WebCoreWheelAt now presents
         // this delta itself on a consumed (1) return, so it needs a real target even when the
         // WebCoreScrollBy fallback below never runs.
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int wrc = -999;
         // Apotheosis: dx/dy here are scroll-offset deltas (finger up -> content moves down -> positive
         // dy), the same convention WebCoreScrollBy takes below. WebCoreWheelAt instead builds a
@@ -3951,14 +3988,17 @@ void MainPage::PumpNestedScroll()
         if (wrc != 1) {
             try { rc = WebCoreScrollBy(dx, dy, rgba->data()); } catch (...) { rc = -1000; }
         }
+        const int paintPath = (wrc == 1 || rc == 0) ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, mySeq, present, wrc]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, mySeq, wrc]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) { s->m_nestedScrollBusy = false; s->m_nestedAccumX = 0; s->m_nestedAccumY = 0; return; }   // 被导航/点击取代
                 if (wrc == 1 || rcCopy == 0) {
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);   // present 模式:WebCoreWheelAt/ScrollBy 已经直呈现到 GpuPanel
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);   // GPU mode self-skips inside PresentSoftwareFrame
                     s->m_lastFrameHash = 0;
                 }
                 s->m_nestedScrollBusy = false;
@@ -4053,13 +4093,15 @@ void MainPage::PumpDrag()
     unsigned long long myGen = m_dragGen;    // per gesture; a late answer from the previous one is dropped
     bool present = m_gpuPresent;
     WebEngine::instance().post([disp, self, phase, px, py, mySeq, myGen, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try { rc = WebCoreDragAt(phase, px, py, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 1 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, phase, mySeq, myGen, present]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, phase, mySeq, myGen]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) { s->DragReset(); return; }   // 被导航/点击取代
                 if (s->m_dragGen != myGen) return;                     // answer belongs to a finished gesture
@@ -4086,7 +4128,8 @@ void MainPage::PumpDrag()
                 if (rcCopy == 1) {
                     // WebCoreDragAt already composited/presented this frame (direct swap in present
                     // mode), same contract as WebCoreWheelAt — only the software path needs the blit.
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                 }
                 s->m_dragBusy = false;
@@ -4131,20 +4174,23 @@ void MainPage::PumpZoomWheel()
     unsigned long long mySeq = m_opSeq;   // as PumpDrag: not a token of its own, but superseded by one
     bool present = m_gpuPresent;
     WebEngine::instance().post([disp, self, px, py, notches, mySeq, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try { rc = WebCoreZoomWheelAt(px, py, notches, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 1 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, mySeq, present]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, mySeq]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 s->m_zoomWheelBusy = false;
                 if (s->m_opSeq != mySeq) { s->m_zoomWheelNotches = 0; return; }   // navigation/click took over
                 if (rcCopy == 1) {
                     // WebCoreZoomWheelAt already composited/presented this frame in present mode,
                     // same contract as WebCoreWheelAt - only the software path needs the blit.
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                 }
                 if (s->m_zoomWheelNotches) s->PumpZoomWheel();
@@ -5151,10 +5197,12 @@ void MainPage::PinchCommit(float newScale, int focalX, int focalY)
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         try { rc = WebCoreSetPageScale(newScale, focalX, focalY, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, newScale, mySeq, present]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, newScale, mySeq]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 // Apotheosis (2837ce0 review item 2) — "the view jumps somewhere else a few seconds
                 //   after a pinch". Everything below used to sit BEHIND the m_opSeq guard, i.e. a
@@ -5196,8 +5244,10 @@ void MainPage::PinchCommit(float newScale, int focalX, int focalY)
                                 + " current=" + std::to_string(s->m_opSeq == mySeq ? 1 : 0)
                                 + " dropped pre-zoom scroll cache");
                 if (s->m_opSeq != mySeq) return;            // 被新操作取代,丢弃迟到帧
-                if (rcCopy == 0)
+                if (rcCopy == 0) {
+                    s->ApplyPaintPath(paintPathCopy);
                     s->PresentSoftwareFrame(rgba, fw, fh);   // present 模式:引擎已 swapBuffers 到 GpuPanel,内部自跳过
+                }
                 // 复位实时变换(新帧已是按新尺度渲染的清晰图;变换归一,避免叠加二次缩放)。
                 s->m_zoomTransform = nullptr;
                 // Apotheosis (review 2026-09-04 item 1): drop the preview through the one place
@@ -5491,7 +5541,7 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
     bool present = m_gpuPresent;
     WebEngine::instance().post([disp, self, kind, utf8, oldSuffix, mySeq, present, cancelled]() {
         if (cancelled && IsNavigationCancelled(cancelled.get())) return;
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try {
             if (kind == 0) rc = WebCoreReplaceImeSuffix(oldSuffix.c_str(), utf8.c_str(), rgba->data());
@@ -5500,6 +5550,7 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
             else rc = WebCoreKeyAction(0, rgba->data());
         } catch (...) { rc = -1000; }
         if (cancelled && IsNavigationCancelled(cancelled.get())) return;
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         // 诊断(imedebug.txt 存在才记):rc=-6/kErrNoDocument → 打字时 canEdit 为 false=丢了可编辑焦点。
         if (ImeDebugEnabled()) {
@@ -5517,8 +5568,9 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
         DrainUIRequests(disp, self, mySeq);   // 0.1.9:回车提交表单等同样会跑到脚本
         auto navW = std::make_shared<std::wstring>(navUrl); auto titleW = std::make_shared<std::wstring>(title);
         int rcCopy = rc; int kindCopy = kind;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, kindCopy, navW, titleW, links, mySeq, cancelled]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, kindCopy, navW, titleW, links, mySeq, cancelled]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq || (cancelled && IsNavigationCancelled(cancelled.get()))) return;
                 if (cancelled) {
@@ -5528,6 +5580,7 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::stri
                     s->SetLoading(false);
                 }
                 if (rcCopy != 0) return;
+                s->ApplyPaintPath(paintPathCopy);
                 if (kindCopy == 1 && !navW->empty() && std::wstring(navW->c_str()) != s->m_currentUrl) {
                     s->ApplyEngineFrame(rgba, fw, fh, ref new String(titleW->c_str()), ref new String(navW->c_str()), links);   // 回车导航:同步地址栏/历史
                     s->CloseKeyboard();
@@ -5676,10 +5729,11 @@ void MainPage::DispatchLiveFrame()
     WebEngine::instance().post([disp, self, mySeq, present]() {
         MainPage^ s0 = self.Get();
         if (!s0 || !s0->m_appForeground) return;   // 已切后台:别在 PLM 冻结风险下跑 JS+绘制(m_liveBusy 由恢复时 StartLiveMode 清)
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999; unsigned hash = 0; int pending = 0;
         const ULONGLONG t0 = GetTickCount64();
         try { rc = WebCoreLiveTick(rgba->data()); if (rc == 0) { hash = WebCoreGetFrameHash(); pending = WebCoreGetPendingResourceCount(); } } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         // 0.1.9:实时帧也在跑页面脚本(rAF/定时器),alert()/文件选择可能从这里冒出来。
         DrainUIRequests(disp, self);
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
@@ -5691,9 +5745,10 @@ void MainPage::DispatchLiveFrame()
         if (g_perfLogEnabled && (++g_memTickCount % 50) == 0)
             WriteMemLog("mem-tick n=" + std::to_string(g_memTickCount) + " " + MemSnapshot() + EngineMemStats());
         int rcCopy = rc; unsigned hashCopy = hash; int pendingCopy = pending;
+        int paintPathCopy = paintPath;
         try {
             disp->RunAsync(CoreDispatcherPriority::Low,
-                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, hashCopy, pendingCopy, mySeq, present, durMs]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, hashCopy, pendingCopy, mySeq, durMs]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     s->m_liveBusy = false;
                     s->m_lastPresentMs = GetTickCount64();
@@ -5710,7 +5765,8 @@ void MainPage::DispatchLiveFrame()
                     }
                     // Apotheosis (M4): the mem-tick line moved to the engine-thread part of this
                     // tick, where the engine-side numbers can be read (EngineMemStats()).
-                    if (hashCopy == s->m_lastFrameHash) {        // 画面没变:静止不停循环——唤醒随时会来,
+                    const bool pathChanged = s->ApplyPaintPath(paintPathCopy);
+                    if (!pathChanged && hashCopy == s->m_lastFrameHash) {        // 画面没变:静止不停循环——唤醒随时会来,
                         // 只让兜底 tick 逐步降速。还有图片/子资源在途 → 保持快节奏,它们的完成回调
                         // 要 RunLoop::cycle 取。
                         if (pendingCopy > 0) s->m_fallbackStaticTicks = 0;
@@ -7418,13 +7474,14 @@ void MainPage::ExtendPageSelection(int x, int y)
     const auto operation = m_opSeq;
     const bool present = m_gpuPresent;
     WebEngine::instance().post([dispatcher, self, x, y, operation, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         const int rc = WebCoreExtendSelectionAt(x, y, rgba->data());
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int width = 0, height = 0;
         EngineFrameSize(width, height);
         try {
             dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
-                [self, operation, rc, rgba, width, height]() {
+                [self, operation, rc, paintPath, rgba, width, height]() {
                     MainPage^ page = self.Get();
                     if (!page || page->m_opSeq != operation) return;
                     if (rc != 0) {
@@ -7432,6 +7489,7 @@ void MainPage::ExtendPageSelection(int x, int y)
                         page->m_selectingEndpoint = true;
                         return;
                     }
+                    page->ApplyPaintPath(paintPath);
                     page->PresentSoftwareFrame(rgba, width, height);
                     page->TitleText->Text = ref new String(page->m_currentTitle.c_str());
                     page->ShowContextMenu(false);
@@ -8538,11 +8596,13 @@ void MainPage::DoFind(int mode)
             else if (mode == 0) rc = WebCoreFindString(q.c_str(), /*matchCase*/ 0, /*wrap*/ 1, rgba->data());
             else rc = WebCoreFindNext(mode == 1 ? 1 : 0, rgba->data());
         } catch (...) { rc = -1000; }
+        const int paintPath = rc >= 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc; int modeCopy = mode; bool clearCopy = clear;
+        int paintPathCopy = paintPath;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, modeCopy, clearCopy, present, mySeq]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, modeCopy, clearCopy, mySeq]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     if (s->m_opSeq != mySeq) return;   // 被更新操作/看门狗取代
                     s->m_interacting = false;
@@ -8556,6 +8616,7 @@ void MainPage::DoFind(int mode)
                         s->FindCount->Text = ref new String(L"");
                         return;
                     }
+                    s->ApplyPaintPath(paintPathCopy);
                     s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                     if (clearCopy) s->FindCount->Text = ref new String(L"");
@@ -9158,14 +9219,16 @@ void MainPage::UpdateEngineViewport(const char* why, bool force, int forceW, int
     Platform::Agile<MainPage^> self(this);
     unsigned long long mySeq = m_opSeq;   // as PumpScroll: not a token of its own, but superseded by one
     WebEngine::instance().post([disp, self, ew, eh, oldW, oldH, present, staticPage, mySeq, occ]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999, surfW = 0, surfH = 0;
         try { WebCoreSetBottomOcclusion(occ); } catch (...) {}
         try { rc = WebCoreResize(ew, eh, &surfW, &surfH, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         if (rc == 0) NoteEngineFrameSize(ew, eh);   // the engine is on this viewport from here on
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, rcCopy, mySeq, present, staticPage, ew, eh, oldW, oldH, surfW, surfH]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, rcCopy, paintPathCopy, mySeq, staticPage, ew, eh, oldW, oldH, surfW, surfH]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 // What ANGLE really made of it (traced on the UI thread - WriteStage has one
                 //   truncate-once static and is not written for two writers). If this ever stops
@@ -9305,7 +9368,10 @@ void MainPage::UpdateEngineViewport(const char* why, bool force, int forceW, int
                 //   no session), and RenderStaticPage's own frame is on its way - presenting this
                 //   one would be a black flash between the two. (rcCopy is 0 here: every failure
                 //   returned above.)
-                if (!present && !staticPage) s->PresentSoftwareFrame(rgba, ew, eh);
+                if (!staticPage) {
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, ew, eh);
+                }
                 s->m_lastFrameHash = 0;              // force the next live frame to be re-shown
                 if (!staticPage) {
                     s->SyncLinksAfterScroll();       // the hit table was built for the old layout
@@ -9350,6 +9416,7 @@ void MainPage::RenderStaticPage(const char* why)
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         try { rc = WebCoreRenderHtml(html.c_str(), w, h, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         if (rc == 0) NoteEngineFrameSize(w, h);
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
         try {
@@ -9363,11 +9430,13 @@ void MainPage::RenderStaticPage(const char* why)
             }
         } catch (...) {}
         const int rcCopy = rc;
+        const int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, w, h, links, rcCopy, mySeq]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, w, h, links, rcCopy, paintPathCopy, mySeq]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) return;
                 if (rcCopy != 0) return;
+                s->ApplyPaintPath(paintPathCopy);
                 s->PresentSoftwareFrame(rgba, w, h);
                 s->m_pageLinks = *links;
                 s->m_lastFrameHash = 0;

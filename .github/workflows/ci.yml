@@ -211,6 +211,18 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Werror -pthread -I tests/uibridge/fakes -I port tests/uibridge/test_callback_reentry.cpp port/PortUIBridge.cpp -o /tmp/test-uibridge-callback-reentry
           timeout 15s /tmp/test-uibridge-callback-reentry
 
+  gpu-present-fallback:
+    name: GPU 呈现回退 / GPU present fallback
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run fake-GL present fallback tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I port tests/gpu/test_present_fallback.cpp -o /tmp/test-gpu-present-fallback
+          /tmp/test-gpu-present-fallback
+      - name: Check synchronized ABI and driver/host wiring
+        run: python3 tests/gpu/check_present_wiring.py
+
   ime-range:
     name: IME range ABI / IME range editing
     runs-on: ubuntu-latest

@@ -541,6 +541,9 @@ namespace Harness {
         void UpdateEngineViewport(const char* why, bool force, int forceW = 0, int forceH = 0);
         void WirePresentPanelSizeChanged();
         void OnPresentPanelSizeChanged(Platform::Object^ sender, Windows::UI::Xaml::SizeChangedEventArgs^ e);
+        // Apotheosis: adopt the path that actually produced a completed engine
+        // frame. UI thread only; the path is captured beside the engine call.
+        bool ApplyPaintPath(int paintPath);
         // Apotheosis (landscape, 0.1.9.43): re-render the session-less page on screen (start page /
         //   error page) at the current viewport - see RenderStaticPage in MainPage.xaml.cpp.
         void RenderStaticPage(const char* why);
@@ -687,8 +690,8 @@ namespace Harness {
         std::vector<Tab> m_tabs;
         int m_activeTab { 0 };
         unsigned long long m_nextTabId { 1 };
-        bool m_gpuOn { false };       // GPU 合成是否已开(一次性;引擎侧 g_gpuActive 无 teardown,重启回软件)
-        bool m_gpuPresent { false };  // GPU 直呈现模式(合成直接画到 GpuPanel,省 readback+blit)
+        bool m_gpuOn { false };       // GPU init succeeded (one-shot; not the current frame's paint path)
+        bool m_gpuPresent { false };  // Actual last frame path: checked direct present vs software/readback
         bool m_gpuDefault { true };   // 默认启用 GPU(设置可关;启动后首个网络页加载完自动开)
         // Apotheosis (2026-10-18): 920/930 适配。ANGLE 后端只覆盖 WDDM 2.0 设备
         // (Lumia 950/950XL,真机验证);WDDM 1.x 机型(920/930/925/928/1520/Icon/640/650...)

@@ -535,6 +535,21 @@ void WebCoreSetPageWidthFactor(float factor);
 // anything else ignored. DNS only: libcurl cannot open a reusable connection ahead of time (see
 // WebCoreDriver.cpp). Non-blocking (work queue), idempotent per host, engine thread.
 void WebCorePreconnect(const char* url);
+// Apotheosis: the path that actually produced the most recent frame. Read on the
+// engine thread immediately after a paint call and carry the value to the UI;
+// never infer the display path from the GPU mode captured when work was queued.
+enum WebCorePaintPath {
+    WEBCORE_PAINT_PATH_NONE = 0,
+    WEBCORE_PAINT_PATH_SOFTWARE = 1,       // Cairo RGBA buffer was filled
+    WEBCORE_PAINT_PATH_GPU_PRESENT = 2,    // checked swapBuffers direct-present
+    WEBCORE_PAINT_PATH_GPU_READBACK = 3,   // offscreen RGBA snapshot (not screen present)
+};
+int WebCoreGetLastPaintPath();
+// Direct-present failures latch software fallback until WebCoreGpuInit performs
+// an explicit context recovery. paint calls return kOK when the software frame
+// succeeds; WebCoreComposite exposes the checked GPU error instead.
+//   -24 makeContextCurrent failed; -25 swapBuffers failed;
+//   -26 GL error during present; -27 GPU present is latched unavailable.
 int WebCoreEnableCompositing();                       // M1: 1 if GPU compositing is live (root GraphicsLayer attached)
 int WebCoreGpuInit(void* nativeWindow, int w, int h); // M2: init GPU present (engine thread). nativeWindow=SwapChainPanel PropertySet IInspectable*; nullptr=offscreen(readback)
 int WebCoreComposite();                               // M2: composite current session layer tree to the window surface (swapBuffers)
