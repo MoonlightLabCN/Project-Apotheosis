@@ -221,10 +221,14 @@ if (-not (Test-Path $vclibsSource -PathType Leaf)) { throw 'Verified ARM VCLibs 
 Copy-Item $vclibsSource (Join-Path $env:APO_PACKAGE_DIR 'Microsoft.VCLibs.arm.14.00.appx')
 $vclibsProvenance = Join-Path $env:RUNNER_TEMP 'apotheosis-vclibs\provenance.json'
 if (Test-Path $vclibsProvenance) { Copy-Item $vclibsProvenance (Join-Path $env:APO_PACKAGE_DIR 'vclibs-provenance.json') }
+$networkProvenance = Join-Path $env:RUNNER_TEMP 'apotheosis-network-runtime.json'
+if (-not (Test-Path $networkProvenance -PathType Leaf)) { throw 'Network runtime provenance was not generated.' }
+Copy-Item $networkProvenance (Join-Path $env:APO_PACKAGE_DIR 'network-runtime-provenance.json')
 $installNotes = @"
 Apotheosis $($identity.Version) ARM32 preview
 Signing: $signingType
 Certificate SHA-256: $certificateHash
+Network runtime provenance: network-runtime-provenance.json
 
 Install the AppX together with Microsoft.VCLibs.arm.14.00.appx when the device does not already have the dependency.
 Test-signed packages require trusting the included public certificate on the device and may not upgrade an existing differently-signed installation.

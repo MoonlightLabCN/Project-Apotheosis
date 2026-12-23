@@ -292,9 +292,10 @@ jobs:
           jq -e --arg version "$version" \
             '.isPrerelease == true and
              ([.assets[].name] | index("Harness_\($version)_ARM.appx") != null) and
-             ([.assets[].name] | index("Harness_\($version)_ARM.cer") != null) and
-             ([.assets[].name] | index("SHA256SUMS.txt") != null) and
-             ([.assets[].name] | index("Microsoft.VCLibs.arm.14.00.appx") != null)' \
+              ([.assets[].name] | index("Harness_\($version)_ARM.cer") != null) and
+              ([.assets[].name] | index("SHA256SUMS.txt") != null) and
+              ([.assets[].name] | index("Microsoft.VCLibs.arm.14.00.appx") != null) and
+              ([.assets[].name] | index("network-runtime-provenance.json") != null)' \
             release.json >/dev/null
           latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
           test "$latest_tag" != "$tag"

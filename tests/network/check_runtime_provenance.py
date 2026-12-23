@@ -2,7 +2,7 @@ from pathlib import Path
 
 
 runtime = Path(".github/scripts/apotheosis-runtime.py").read_text(encoding="utf-8")
-build = Path(".github/scripts/apotheosis-build.ps1").read_text(encoding="utf-8")
+sign = Path(".github/scripts/apotheosis-sign-package.ps1").read_text(encoding="utf-8")
 
 for needle in (
     "apotheosis-network-runtime.json",
@@ -14,7 +14,7 @@ for needle in (
     if needle not in runtime:
         raise SystemExit(f"network runtime provenance missing: {needle}")
 
-if "network-runtime-provenance.json" not in build:
+if "network-runtime-provenance.json" not in sign:
     raise SystemExit("network runtime provenance is not included in the package")
 
 compile(runtime, ".github/scripts/apotheosis-runtime.py", "exec")
