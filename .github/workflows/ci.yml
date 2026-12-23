@@ -163,6 +163,14 @@ jobs:
       - name: Check synthetic-data and offline constraints
         run: python3 tests/ime/check_fixture.py
 
+  network-provenance:
+    name: 网络运行期来源 / Network runtime provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check provenance generation and packaging
+        run: python3 tests/network/check_runtime_provenance.py
+
   docs:
     name: 文档与模板 / Docs & templates
     runs-on: ubuntu-latest
