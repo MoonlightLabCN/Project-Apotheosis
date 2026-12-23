@@ -191,6 +191,7 @@ namespace Harness {
         void CloseTab(int i);
         void SwitchTab(int i);
         int FindTabIndexById(unsigned long long id) const;
+        void PrepareTabTransition(bool captureCurrent);
         void UpdateTabCount();
         // Apotheosis: 标签切换快照。
         void CaptureActiveTabSnapshot();  // 把当前会话最后一帧读回,存进**离开**的那个标签(引擎线程,异步)
