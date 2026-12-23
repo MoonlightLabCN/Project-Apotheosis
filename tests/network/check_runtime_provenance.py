@@ -1,0 +1,20 @@
+from pathlib import Path
+
+
+runtime = Path(".github/scripts/apotheosis-runtime.py").read_text(encoding="utf-8")
+build = Path(".github/scripts/apotheosis-build.ps1").read_text(encoding="utf-8")
+
+for needle in (
+    "apotheosis-network-runtime.json",
+    "source_appx_sha256",
+    "provenance[\"dlls\"][dll] = describe_binary(binary)",
+    "provenance[\"nghttp2_present\"]",
+):
+    if needle not in runtime:
+        raise SystemExit(f"network runtime provenance missing: {needle}")
+
+if "network-runtime-provenance.json" not in build:
+    raise SystemExit("network runtime provenance is not included in the package")
+
+compile(runtime, ".github/scripts/apotheosis-runtime.py", "exec")
+print("network runtime provenance checks passed")

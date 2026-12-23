@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Apotheosis IME regression fixture</title>
+<style>
+body{font:16px/1.4 Segoe UI,sans-serif;margin:16px;background:#f5f6f8;color:#202124}
+fieldset{border:1px solid #c7ced4;border-radius:8px;margin:0 0 12px;padding:12px}
+legend{font-weight:600}
+label{display:block;margin:8px 0 4px}
+input,textarea,[contenteditable]{box-sizing:border-box;width:100%;min-height:42px;padding:8px;border:1px solid #80868b;border-radius:4px;background:#fff;color:#202124;font:inherit}
+textarea{min-height:96px}
+[contenteditable]{min-height:96px;overflow:auto}
+button{padding:8px 12px;margin:4px 4px 4px 0}
+pre{white-space:pre-wrap;word-break:break-word;background:#10171d;color:#f4f7f8;padding:12px;border-radius:6px;max-height:320px;overflow:auto}
+.hint{color:#5f6368;font-size:14px}
+@media(prefers-color-scheme:dark){body{background:#080d11;color:#f4f7f8}input,textarea,[contenteditable]{background:#172129;color:#f4f7f8;border-color:#5f6b73}.hint{color:#b0bcc4}pre{background:#000}}
+</style>
+</head>
+<body>
+<h1>IME regression fixture</h1>
+<p class="hint">Synthetic data only. Results contain event types, lengths, ranges, timestamps, and counts; never input text, candidate words, passwords, URLs, or chat content.</p>
+<div id="controls">
+  <button type="button" data-length="10">Fill 10</button>
+  <button type="button" data-length="100">Fill 100</button>
+  <button type="button" data-length="1000">Fill 1000</button>
+  <button type="button" data-length="10000">Fill 10000</button>
+  <button type="button" id="clear">Clear fields</button>
+  <button type="button" id="reset">Reset results</button>
+</div>
+<fieldset><legend>input</legend><label>Plain <input id="plain" type="text" autocomplete="off" spellcheck="false"></label><label>Password <input id="password" type="password" autocomplete="off"></label><label>Search <input id="search" type="search" autocomplete="off"></label></fieldset>
+<fieldset><legend>textarea</legend><textarea id="textarea" autocomplete="off" spellcheck="false"></textarea></fieldset>
+<fieldset><legend>contenteditable</legend><div id="contenteditable" contenteditable="true" role="textbox" aria-multiline="true" spellcheck="false"></div></fieldset>
+<h2>Results</h2>
+<pre id="results">[]</pre>
+<script>
+(() => {
+  'use strict';
+  const results = [];
+  const fields = ['plain', 'password', 'search', 'textarea', 'contenteditable'];
+  const startTime = performance.now();
+
+  function kindOf(target) {
+    return target && target.id ? target.id : 'unknown';
+  }
+  function lengthOf(target) {
+    if (!target) return 0;
+    if (target.isContentEditable) return (target.textContent || '').length;
+    return (target.value || '').length;
+  }
+  function selectionOf(target) {
+    if (!target) return [0, 0];
+    if (target.isContentEditable) {
+      const selection = window.getSelection();
+      if (!selection || selection.rangeCount === 0 || !target.contains(selection.anchorNode)) return [0, 0];
+      return [selection.anchorOffset, selection.focusOffset];
+    }
+    return [target.selectionStart == null ? 0 : target.selectionStart, target.selectionEnd == null ? 0 : target.selectionEnd];
+  }
+  function record(type, target, extra) {
+    const selection = selectionOf(target);
+    results.push(Object.assign({
+      type,
+      target: kindOf(target),
+      length: lengthOf(target),
+      anchor: selection[0],
+      focus: selection[1],
+      timeMs: Number((performance.now() - startTime).toFixed(3))
+    }, extra || {}));
+    render();
+  }
+  function render() {
+    document.getElementById('results').textContent = JSON.stringify(results, null, 2);
+  }
+  function reset() {
+    results.length = 0;
+    render();
+  }
+  function fill(length) {
+    const value = 'a'.repeat(length);
+    for (const id of fields) {
+      const target = document.getElementById(id);
+      if (target.isContentEditable) target.textContent = value;
+      else target.value = value;
+    }
+    reset();
+  }
+
+  for (const id of fields) {
+    const target = document.getElementById(id);
+    for (const type of ['beforeinput', 'input', 'keydown', 'keyup', 'compositionstart', 'compositionupdate', 'compositionend']) {
+      target.addEventListener(type, event => {
+        const extra = { inputType: event.inputType || '' };
+        if (type === 'compositionupdate' || type === 'compositionend') {
+          extra.dataLength = event.data ? event.data.length : 0;
+        }
+        record(type, target, extra);
+      });
+    }
+    target.addEventListener('selectionchange', () => record('selectionchange', target));
+    if (target.isContentEditable) {
+      new MutationObserver(mutations => {
+        let addedNodes = 0;
+        let removedNodes = 0;
+        let addedTextLength = 0;
+        let removedTextLength = 0;
+        for (const mutation of mutations) {
+          addedNodes += mutation.addedNodes.length;
+          removedNodes += mutation.removedNodes.length;
+          for (const node of mutation.addedNodes) addedTextLength += (node.textContent || '').length;
+          for (const node of mutation.removedNodes) removedTextLength += (node.textContent || '').length;
+        }
+        record('mutation', target, { addedNodes, removedNodes, addedTextLength, removedTextLength });
+      }).observe(target, { childList: true, subtree: true, characterData: true });
+    }
+  }
+
+  document.getElementById('controls').addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    if (button.dataset.length) fill(Number(button.dataset.length));
+    else if (button.id === 'clear') {
+      for (const id of fields) {
+        const target = document.getElementById(id);
+        if (target.isContentEditable) target.textContent = '';
+        else target.value = '';
+      }
+      reset();
+    } else if (button.id === 'reset') reset();
+  });
+
+  window.__IME_RESULTS__ = results;
+  window.__IME_RESET__ = reset;
+  render();
+})();
+</script>
+</body>
+</html>
