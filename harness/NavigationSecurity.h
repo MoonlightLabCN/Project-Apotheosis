@@ -23,21 +23,28 @@ inline std::wstring Scheme(const std::wstring& raw)
     return value.substr(0, colon);
 }
 
-enum class State { Pending, Secure, Insecure, Failed };
+enum class State { Neutral, Pending, Secure, Insecure, Failed };
 
-inline State Classify(const std::wstring& raw, bool navigationFailed)
+inline State Classify(const std::wstring& raw, bool loading, bool loadOk)
 {
-    if (navigationFailed)
-        return State::Failed;
-    const std::wstring urlScheme = Scheme(raw);
-    if (urlScheme == L"https")
-        return State::Secure;
-    return State::Insecure;
+    const std::wstring lower = LowerAscii(raw);
+    if (lower.empty() || lower == L"about:home" || lower.compare(0, 6, L"about:") == 0)
+        return State::Neutral;
+    if (lower.compare(0, 8, L"https://") == 0) {
+        if (loading)
+            return State::Pending;
+        return loadOk ? State::Secure : State::Failed;
+    }
+    if (lower.compare(0, 7, L"http://") == 0)
+        return State::Insecure;
+    return State::Neutral;
 }
 
 inline const wchar_t* Label(State state)
 {
     switch (state) {
+    case State::Neutral:
+        return L"Internal page";
     case State::Pending:
         return L"Navigation pending";
     case State::Secure:

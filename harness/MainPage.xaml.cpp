@@ -10,6 +10,7 @@
 #include "MediaAudio.h"     // Apotheosis (media-mf): 媒体音频设备(AudioGraph,UI 线程)
 #include "UrlLog.h"
 #include "AddressBarModel.h"
+#include "NavigationSecurity.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -2532,6 +2533,9 @@ void MainPage::UpdateNavButtons()
 void MainPage::SetLoading(bool loading)
 {
     m_loading = loading;
+    if (loading)
+        m_lastLoadOk = false;
+    UpdateLockIcon();
     const auto strip = loading ? Windows::UI::Xaml::Visibility::Visible
                                : Windows::UI::Xaml::Visibility::Collapsed;
     Progress->IsIndeterminate = loading;
@@ -2914,6 +2918,7 @@ void MainPage::AdoptFinalUrl(const std::wstring& finalUrl)
 void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk, bool restoredZoom)
 {
     if (m_loadWatchdog) m_loadWatchdog->Stop();
+    m_lastLoadOk = loadOk;
     // Apotheosis: 新会话的第一帧已经呈现(GPU 面已 swapBuffers / 软件面已贴图,见调用点),
     //   切换快照的占位使命结束 —— 上面的切面逻辑已按本页真实状态设好 m_gpuPresent。
     HideTabSnapshot();
@@ -6400,17 +6405,24 @@ void MainPage::UpdateUrlActionGlyph()
 void MainPage::UpdateLockIcon()
 {
     if (!LockIcon) return;
-    const std::wstring& u = m_currentUrl;
-    if (u.empty() || u == L"about:home" || u.rfind(L"about:", 0) == 0) {
-        LockIcon->Text = ref new String(L"");
-    } else if (u.rfind(L"https://", 0) == 0) {
+    switch (NavigationSecurity::Classify(m_currentUrl, m_loading, m_lastLoadOk)) {
+    case NavigationSecurity::State::Secure:
         LockIcon->Text = ref new String(L"\xE72E");
         LockIcon->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0x5C, 0xB8, 0x5C));
-    } else if (u.rfind(L"http://", 0) == 0) {
+        break;
+    case NavigationSecurity::State::Insecure:
+    case NavigationSecurity::State::Failed:
         LockIcon->Text = ref new String(L"\xE7BA");
         LockIcon->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0xE0, 0xA0, 0x30));
-    } else {
+        break;
+    case NavigationSecurity::State::Pending:
+        LockIcon->Text = ref new String(L"\xE7BA");
+        LockIcon->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0xE0, 0xA0, 0x30));
+        break;
+    case NavigationSecurity::State::Neutral:
+    default:
         LockIcon->Text = ref new String(L"");
+        break;
     }
 }
 
