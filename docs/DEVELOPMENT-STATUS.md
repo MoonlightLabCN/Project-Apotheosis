@@ -23,14 +23,14 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 
 | ID | Status | Evidence / next action |
 |---|---|---|
-| P0 audit | In progress | Auth, branches, history, PRs, issues, releases, docs, and successful run inspected. CI hardening audit in progress. |
+| P0 audit | Complete | Auth, branches, history, PRs, issues, releases, docs, successful experiment, clean-build path, signing, packaging, cache, and publish paths inspected. |
 | P0 branch | Implemented | `dev/apotheosis-mobilecore-preview` exists and tracks the same-named remote branch. |
-| P0 CI/CD | Implemented, pending CI | Full workflow now targets the dev branch, supports dispatch, uses content-addressed complete caches, verifies patched sources, supports persistent/test signing, deepens package checks, and publishes immutable prereleases. |
+| P0 CI/CD | Verified | Full workflow targets the dev branch, supports dispatch, reuses exact-key complete caches, verifies patched sources and ARM32 payloads, supports persistent/test signing, and publishes immutable prereleases. Final run `51422491269` passed build and publish in 6m25s using the saved WebKit cache. |
 | P0 preview verifier | Implemented on isolated branch | `tools/verify-preview` independently checks downloaded preview checksums, ARM AppX identity/version/publisher, certificate hash, build metadata, signing type, and absence of private signing files. Unit tests cover valid, tampered, wrong-architecture, and PFX cases. |
 | P0 preview signing label | Implemented on isolated branch | `fix/p0-preview-signing-type` accepts the pipeline's `test-signed` label alongside `test` and `persistent`, with regression tests for both pipeline labels. |
-| P0 docs | In progress | SPEC copied; this status file added. |
-| P0 baseline preview | Pending | Must build the exact hardened development SHA, verify signature/package/assets, and publish a prerelease. |
-| P1-P6 | Pending | Execute incrementally after P0 baseline delivery. |
+| P0 docs | Complete | SPEC copied; status, preview verification, network audit, IME API research, and tab/home audits recorded. |
+| P0 baseline preview | Delivered and independently verified | [`preview-0.9.0.1-51422491269`](https://github.com/MoonlightLabCN/Project-Apotheosis/releases/tag/preview-0.9.0.1-51422491269) from `28be493f`; signed ARM32 AppX, CER, VCLibs, checksums, metadata, and provenance assets verified. Latest stable remains `v0.8.0.6`. |
+| P1-P6 | In progress | Incremental branches are ready for post-baseline integration; device validation remains maintainer-only. |
 | P2.0 network audit | Complete; implementation pending P0 | ARM runtime DLLs come from the hash-pinned 0.8.0.6 AppX while headers come from x64 vcpkg; actual ARM curl/OpenSSL features are unknown. Confirmed port defects: cross-origin redirects can reapply original URL credentials, diagnostics retain full URLs/queries, private session isolation is absent, and suspend flush can time out. Reference AppX lacks `nghttp2.dll`; HTTP/2 must not be claimed. |
 | P2.4 IME audit | Complete; implementation pending P0 | Current input/textarea path batches to one suffix replacement, but still rewrites the full value, ignores selection, and contenteditable loops DeleteBackward. No device evidence yet proves the symptom is gone. |
 | P2.4 WebKit API research | Complete | Fixed-commit source review confirms `setRangeText`/value setters do not provide editing events or undo. The robust path is focus/select range followed by WebCore `TypingCommand`/`insertText`; Apotheosis must implement the equivalent at its driver boundary and smoke-test beforeinput/contenteditable mapping. |
@@ -74,30 +74,31 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - These checks do not replace the Windows ARM32 build or Lumia runtime tests.
 - Lightweight CI passed for P0 commit `6f65284769e26669c8697e1dc362caeb2b137398`: [run 51395509613](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509613).
 - Lightweight CI passed after merging PR #12: [run 51411865416](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51411865416).
+- Lightweight CI passed for the final P0 baseline fixes: [run 51416986281](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51416986281).
 - Full ARM32 CI completed WebKit/cache, driver, and AppX stages but failed in Sign for commit `6f652847`: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563). The failure was the wrong `X509KeyUsageFlags` namespace; PR #12 fixes it in the cache-preserving signing script.
 - Downloaded previews can be independently checked with [`tools/verify-preview.py`](../tools/verify-preview.py); see [`PREVIEW-VERIFICATION.md`](PREVIEW-VERIFICATION.md).
-- P0 progress: dependency provisioning/cache save, pinned WebKit source fetch/patch, clean WebKit compile/cache save, ARM32 driver compile, and AppX creation completed. Run `51411865464` restored the saved cache but its readiness check did not emit `ready=true`, so WebKit is compiling again before the fixed signing/package path.
+- P0 final run [`51422491269`](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51422491269) restored the complete WebKit cache, skipped Engine compilation, rebuilt the driver/AppX, signed and verified the package, uploaded assets, and published the prerelease successfully.
+- The downloaded final preview passed `tools/verify-preview.py` for version `0.9.0.1`, commit `28be493f2f43a06b337bd64d870fa19ac7514df7`, publisher `CN=EdgeHTMLReborn`; the tag resolves to that commit and latest stable remains `v0.8.0.6`.
 - Follow-up lightweight CI hardening: probe workflow now ignores documentation-only pushes, and AppX version checks require a strictly increasing four-part numeric version. Comparison cases were tested locally.
 
 ## Delivery log
 
 | Node | Commit | Actions run | Preview | AppX version / signing | Automated checks | Device tests / blockers |
 |---|---|---|---|---|---|---|
-| P0 baseline | Pending | Pending | Pending | Pending | Pending | Device install and runtime pending |
+| P0 baseline | `28be493f` | [`51422491269`](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51422491269) | [`preview-0.9.0.1-51422491269`](https://github.com/MoonlightLabCN/Project-Apotheosis/releases/tag/preview-0.9.0.1-51422491269) | `0.9.0.1` / test-signed | ARM32 build, signature/package/assets, checksums, cache reuse, publish, and independent verifier passed | Device install, upgrade, runtime, GPU/JIT, network, media, IME, and background tests pending |
 
 ## Post-baseline integration order
 
 After the exact P0 baseline succeeds and its `0.9.0.1` preview is verified, integrate in this order:
 
-1. PR #12 — release retry/asset hardening (`0.9.0.1`, no bump).
-2. PR #13 — ARM network runtime provenance (`0.9.0.1`, no bump).
-3. PR #9 — network credential/log hardening (`0.9.0.2`).
-4. PR #10 — trusted error-page hardening (`0.9.0.3`).
-5. PR #14 — IME selection/range ABI (`0.9.0.4`).
-6. PR #15 — stable tab identities (`0.9.0.5`).
-7. PR #16 — centralized tab transition cleanup (`0.9.0.6`).
-8. PR #18 — bounded regular-tab metadata persistence (`0.9.0.7`).
-9. PR #19 — home search entry and dark theme (`0.9.0.8`).
+1. PR #13 — ARM network runtime provenance (`0.9.0.1`, no bump).
+2. PR #9 — network credential/log hardening (`0.9.0.2`).
+3. PR #10 — trusted error-page hardening (`0.9.0.3`).
+4. PR #14 — IME selection/range ABI (`0.9.0.4`).
+5. PR #15 — stable tab identities (`0.9.0.5`).
+6. PR #16 — centralized tab transition cleanup (`0.9.0.6`).
+7. PR #18 — bounded regular-tab metadata persistence (`0.9.0.7`).
+8. PR #19 — home search entry and dark theme (`0.9.0.8`).
 
 PRs #12 and #13 may swap. PRs #9 → #10 → #14 → #15 → #16 are a hard ancestry chain. A disposable-clone simulation of the full sequence passed all host/structural checks and preserved byte-identical ABI headers. Known textual conflicts are limited to `.github/workflows/ci.yml`, `docs/DEVELOPMENT-STATUS.md`, and `docs/P2-NETWORK-AUDIT.md`; preserve the current dev ledger/jobs and union the network audit sections.
 
