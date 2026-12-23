@@ -48,6 +48,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P0 release retry hardening | Implemented on isolated branch | `ci/p0-release-retry` verifies artifact checksums before publish, rejects private signing files, recovers an existing tag with a missing release, rechecks tag SHA, and verifies required release assets. |
 | P0 persistent signing fix | Implemented on release retry branch | Persistent PFX loading now requires a private key and exports the public CER before trust/verification; the ephemeral certificate path also uses the correct `X509Certificates.X509KeyUsageFlags` type observed failing in run 51395509563. |
 | P0 package asset fix | Implemented on release retry branch | Removed the incorrect requirement to package `WebCoreDriver-gpu.dll`; the driver is statically linked into `Harness.exe`, and the full-host size/ARM PE checks remain. Signing/package verification lives in `apotheosis-sign-package.ps1` so the cache-keyed `apotheosis-build.ps1` stays byte-identical and the completed WebKit cache can be reused. |
+| P0 cache readiness fix | Implemented on isolated branch | Cache probe `51414115970` confirmed an exact-key WebKit cache contains all required libraries and `compile_commands.json` but lacks the redundant stamp. `ci/p0-cache-readiness` validates exact-key caches by artifacts when the stamp is absent and logs missing artifacts explicitly. |
 
 ## Existing release/version inventory
 

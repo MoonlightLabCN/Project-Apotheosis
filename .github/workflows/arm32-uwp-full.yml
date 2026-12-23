@@ -137,11 +137,17 @@ jobs:
           APO_CACHE_KEY: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
         run: |
           $stamp = 'build-clang-gpu/apotheosis-cache-key.txt'
-          if (-not (Test-Path $stamp -PathType Leaf)) { exit 0 }
-          if ((Get-Content $stamp -Raw).Trim() -ne $env:APO_CACHE_KEY) { exit 0 }
+          if (Test-Path $stamp -PathType Leaf) {
+            if ((Get-Content $stamp -Raw).Trim() -ne $env:APO_CACHE_KEY) { exit 0 }
+          } else {
+            Write-Host '::warning::WebKit cache stamp is missing; validating the exact-key cache by its build artifacts.'
+          }
           foreach ($path in 'compile_commands.json', 'lib/bmalloc.lib', 'lib/WTF.lib',
               'lib/JavaScriptCore.lib', 'lib/PAL.lib', 'lib/WebCore.lib') {
-            if (-not (Test-Path "build-clang-gpu/$path" -PathType Leaf)) { exit 0 }
+            if (-not (Test-Path "build-clang-gpu/$path" -PathType Leaf)) {
+              Write-Host "::warning::WebKit cache is incomplete: missing $path"
+              exit 0
+            }
           }
           'ready=true' >> $env:GITHUB_OUTPUT
 
