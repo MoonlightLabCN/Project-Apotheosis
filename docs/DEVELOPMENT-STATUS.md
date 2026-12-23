@@ -29,6 +29,8 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P0 docs | In progress | SPEC copied; this status file added. |
 | P0 baseline preview | Pending | Must build the exact hardened development SHA, verify signature/package/assets, and publish a prerelease. |
 | P1-P6 | Pending | Execute incrementally after P0 baseline delivery. |
+| P2.0 network audit | In progress | ARM runtime DLLs are restored from the hash-pinned 0.8.0.6 AppX rather than built by the pinned ARM vcpkg triplet; actual curl features/version need provenance. Reference AppX lacks `nghttp2.dll`, so HTTP/2 must not be claimed. |
+| P2.4 IME audit | Complete; implementation pending P0 | Current input/textarea path batches to one suffix replacement, but still rewrites the full value, ignores selection, and contenteditable loops DeleteBackward. No device evidence yet proves the symptom is gone. |
 
 ## Existing release/version inventory
 
