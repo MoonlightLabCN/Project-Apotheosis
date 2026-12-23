@@ -1,7 +1,7 @@
 from pathlib import Path
 
 
-script = Path(".github/scripts/apotheosis-build.ps1").read_text(encoding="utf-8")
+script = Path(".github/scripts/apotheosis-sign-package.ps1").read_text(encoding="utf-8")
 persistent_start = script.index("if ($persistentSigning)")
 persistent_end = script.index("} else {", persistent_start)
 persistent = script[persistent_start:persistent_end]

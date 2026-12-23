@@ -184,7 +184,7 @@ jobs:
           APO_SIGNING_PFX_BASE64: ${{ secrets.APO_SIGNING_PFX_BASE64 }}
           APO_SIGNING_PASSWORD: ${{ secrets.APO_SIGNING_PASSWORD }}
           APO_TIMESTAMP_URL: ${{ secrets.APO_TIMESTAMP_URL }}
-        run: ./.github/scripts/apotheosis-build.ps1 -Mode Sign
+        run: ./.github/scripts/apotheosis-sign-package.ps1 -Mode Sign
 
       - name: Upload the complete signed browser
         uses: actions/upload-artifact@v4

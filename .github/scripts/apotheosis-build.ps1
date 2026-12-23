@@ -125,13 +125,9 @@ try {
         $password = $env:APO_SIGNING_PASSWORD
         $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
             $pfxFile, $password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
-        if (-not $certificate.HasPrivateKey) {
-            throw 'Persistent signing certificate does not contain a private key.'
-        }
         if ($certificate.Subject -ne [string]$identity.Publisher) {
             throw "Signing certificate subject '$($certificate.Subject)' does not match manifest Publisher '$($identity.Publisher)'."
         }
-        [IO.File]::WriteAllBytes($cerFile, $certificate.Export('Cert'))
         $signingType = 'persistent'
     } else {
         $password = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
@@ -192,8 +188,7 @@ $vclibs = $packed.SelectSingleNode("//*[local-name()='PackageDependency' and @Na
 if (-not $vclibs -or $vclibs.Publisher -ne 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US') {
     throw 'The required ARM VCLibs dependency is missing or changed.'
 }
-# WebCoreDriver is statically linked into Harness.exe; the GPU DLL is intentionally not packaged.
-foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt') {
+foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt', 'WebCoreDriver-gpu.dll') {
     if (-not (Test-Path "$unpacked\$asset" -PathType Leaf)) {
         throw "Missing packaged asset $asset"
     }
