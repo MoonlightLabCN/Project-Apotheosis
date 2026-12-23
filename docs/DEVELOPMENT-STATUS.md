@@ -70,9 +70,10 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - `git diff --check` passed.
 - These checks do not replace the Windows ARM32 build or Lumia runtime tests.
 - Lightweight CI passed for P0 commit `6f65284769e26669c8697e1dc362caeb2b137398`: [run 51395509613](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509613).
+- Lightweight CI passed after merging PR #12: [run 51411865416](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51411865416).
 - Full ARM32 CI completed WebKit/cache, driver, and AppX stages but failed in Sign for commit `6f652847`: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563). The failure was the wrong `X509KeyUsageFlags` namespace; PR #12 fixes it in the cache-preserving signing script.
 - Downloaded previews can be independently checked with [`tools/verify-preview.py`](../tools/verify-preview.py); see [`PREVIEW-VERIFICATION.md`](PREVIEW-VERIFICATION.md).
-- P0 progress: dependency provisioning/cache save, pinned WebKit source fetch/patch, clean WebKit compile/cache save, ARM32 driver compile, and AppX creation completed. The next run should restore the saved WebKit cache and exercise the fixed signing/package path.
+- P0 progress: dependency provisioning/cache save, pinned WebKit source fetch/patch, clean WebKit compile/cache save, ARM32 driver compile, and AppX creation completed. Run `51411865464` restored the saved cache but its readiness check did not emit `ready=true`, so WebKit is compiling again before the fixed signing/package path.
 - Follow-up lightweight CI hardening: probe workflow now ignores documentation-only pushes, and AppX version checks require a strictly increasing four-part numeric version. Comparison cases were tested locally.
 
 ## Delivery log
