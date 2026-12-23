@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "MediaAudioGeneration.h"
 #include "MediaAudioStartupState.h"
 
 #include <ppltasks.h>
@@ -50,7 +51,8 @@ private:
     // AudioGraphSettings::PrimaryRenderDevice (the graph's implicit binding produced a
     // null sink on device: everything pushed was consumed, at real-time speed, silently).
     void CreateGraphFor(int sampleRate, int channels,
-        Windows::Devices::Enumeration::DeviceInformation^ renderDevice);
+        Windows::Devices::Enumeration::DeviceInformation^ renderDevice,
+        MediaAudioGeneration::Token generation);
     void OnQuantumStarted(Windows::Media::Audio::AudioFrameInputNode^ sender,
         Windows::Media::Audio::FrameInputNodeQuantumStartedEventArgs^ args);
     void Reset();
@@ -71,6 +73,7 @@ private:
     int m_sampleRate { 0 };
     int m_channels { 0 };
     MediaAudioStartupState m_startupState;
+    MediaAudioGeneration m_generation;
     bool m_failed { false };
 
     unsigned long long m_quanta { 0 };

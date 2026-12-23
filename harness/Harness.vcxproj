@@ -99,6 +99,7 @@
     <ClInclude Include="GpuInitGuard.h" />
     <ClInclude Include="GpuProbe.h" />
     <ClInclude Include="MediaAudio.h" />
+    <ClInclude Include="MediaAudioGeneration.h" />
     <ClInclude Include="MediaAudioStartupState.h" />
   </ItemGroup>
 
