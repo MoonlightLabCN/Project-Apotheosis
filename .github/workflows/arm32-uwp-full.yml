@@ -262,8 +262,15 @@ jobs:
               --title "Apotheosis $version ARM32 preview" --notes-file "$notes" \
               --prerelease --latest=false artifact/*
           }
+          resolve_tag_commit() {
+            local direct peeled
+            direct=$(git ls-remote "$repo_url" "refs/tags/$tag" | cut -f1)
+            test -n "$direct"
+            peeled=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
+            if [ -n "$peeled" ]; then printf '%s\n' "$peeled"; else printf '%s\n' "$direct"; fi
+          }
           if git ls-remote --exit-code --tags "$repo_url" "refs/tags/$tag" >/dev/null 2>&1; then
-            tag_sha=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
+            tag_sha=$(resolve_tag_commit)
             test "$tag_sha" = "$sha"
             if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               create_release
@@ -271,7 +278,7 @@ jobs:
           else
             create_release "$sha"
           fi
-          tag_sha=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
+          tag_sha=$(resolve_tag_commit)
           test "$tag_sha" = "$sha"
           gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
             --json tagName,isPrerelease,assets,url > release.json
