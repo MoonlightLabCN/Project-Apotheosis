@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 SOURCES = (
-    "WebCoreDriver", "PortPlatformStrategies", "LoadingFrameLoaderClient", "PortNetworkStorageSession",
+    "WebCoreDriver", "PortPerfLog", "PortPlatformStrategies", "LoadingFrameLoaderClient", "PortNetworkStorageSession",
     "PortChromeClient", "PortWebSocket", "PortUIBridge", "PortSQLiteAppContainer", "PortStorage",
     "PortSocketStreamHandle", "PortAudioOutput", "PortMediaAudio", "webcore-driver-stubs",
     "stubs-crypto", "stubs-pasteboard", "stubs-network", "stubs-ax", "stubs-other", "stubs-loader",
