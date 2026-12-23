@@ -171,6 +171,14 @@ jobs:
       - name: Check stable tab identity coverage
         run: python3 tests/ui/check_tab_ids.py
 
+  tab-transition:
+    name: 标签切换清理 / Tab transition cleanup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check centralized tab transition cleanup
+        run: python3 tests/ui/check_tab_transition.py
+
   url-log:
     name: 安全回归 / Security regressions
     runs-on: ubuntu-latest

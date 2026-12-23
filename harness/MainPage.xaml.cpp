@@ -7960,21 +7960,15 @@ void MainPage::OpenUrlInNewTab(const std::string& url)
 {
     if (url.empty())
         return;
-    // 浮层开着时先收掉,否则新标签加载完用户看到的还是旧浮层。
-    HideActionMenu();
-    HideSuggestions();
     HideTabSwitcher();
 
     std::wstring wide = Utf8ToWide(url);
+    EndGesture(GestureEnd::TabSwitch);
     SaveActiveTab();
+    PrepareTabTransition(true);
     Tab t; t.id = m_nextTabId++; t.currentUrl = wide;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
-    // 与 NewTab() 同样的作废流程:换 op 序号让在途回调失效,清导航栈/缩放/标题。
-    ++m_opSeq;
-    m_interacting = false;
-    if (m_loadWatchdog) m_loadWatchdog->Stop();
-    m_loading = false;
     m_navStack.clear(); m_navIndex = -1;
     m_currentUrl.clear(); m_currentTitle.clear();
     m_pageScale = 1.0f;
@@ -8447,6 +8441,21 @@ void MainPage::HideTabSnapshot()
     m_snapBmp = nullptr;
 }
 
+void MainPage::PrepareTabTransition(bool captureCurrent)
+{
+    EndGesture(GestureEnd::TabSwitch);
+    HideActionMenu();
+    HideSuggestions();
+    DismissKeyboardForOverlay();
+    if (captureCurrent)
+        CaptureActiveTabSnapshot();
+    ++m_opSeq;
+    m_interacting = false;
+    if (m_loadWatchdog) m_loadWatchdog->Stop();
+    SetLoading(false);
+    CancelPendingFirstNav();
+}
+
 void MainPage::SaveActiveTab()
 {
     if (m_activeTab < 0 || m_activeTab >= (int)m_tabs.size()) return;
@@ -8482,22 +8491,13 @@ int MainPage::FindTabIndexById(unsigned long long id) const
 void MainPage::RestoreTab(int i)
 {
     if (i < 0 || i >= (int)m_tabs.size()) return;
-    // Apotheosis (review 2026-09-04 item 3): the gesture that opened the switcher belongs to the
-    //   tab we are leaving. NavigateTo() below ends it too, but not before ShowTabSnapshot()/the
-    //   scale restore have run against gesture state from another page.
-    EndGesture(GestureEnd::TabSwitch);
+    PrepareTabTransition(false);
     m_activeTab = i;
     const Tab& t = m_tabs[i];
     m_navStack = t.navStack;
     m_navIndex = t.navIndex;
     m_currentUrl = t.currentUrl;
     m_currentTitle = t.currentTitle;
-    // 切到该标签:作废在途、清加载锁,重载其 URL 重建单热会话。
-    ++m_opSeq;
-    m_interacting = false;
-    if (m_loadWatchdog) m_loadWatchdog->Stop();
-    SetLoading(false);          // 同 NewTab:复位进度条/图标,并清掉 GPU 优先拦截置的加载态
-    CancelPendingFirstNav();    // 上一个标签攒下的待发导航不许打进这个标签
     UpdateNavButtons();
     UpdateLockIcon();
     m_urlSyncing = true;
@@ -8509,18 +8509,12 @@ void MainPage::RestoreTab(int i)
 
 void MainPage::NewTab()
 {
-    EndGesture(GestureEnd::TabSwitch);   // Apotheosis (review 2026-09-04 item 3): see RestoreTab
+    EndGesture(GestureEnd::TabSwitch);
     SaveActiveTab();
-    CaptureActiveTabSnapshot();   // Apotheosis: 离开的标签留一帧,切回来时秒出画面
+    PrepareTabTransition(true);
     Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
-    // 清空全局,作废在途,重载主页。
-    ++m_opSeq;
-    m_interacting = false;
-    if (m_loadWatchdog) m_loadWatchdog->Stop();
-    SetLoading(false);          // 直接写 m_loading 会漏掉进度条/地址栏图标复位(GPU 优先拦截也置过它)
-    CancelPendingFirstNav();    // 上一个标签攒下的待发导航不许打进新标签
     m_navStack.clear(); m_navIndex = -1;
     m_currentUrl.clear(); m_currentTitle.clear();
     m_pageScale = 1.0f;
@@ -8534,11 +8528,10 @@ void MainPage::CloseTab(int i)
     bool wasActive = (i == m_activeTab);
     m_tabs.erase(m_tabs.begin() + i);
     if (m_tabs.empty()) {                      // 关到空:留一个主页标签
+        PrepareTabTransition(false);
         Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
         m_tabs.push_back(t);
         m_activeTab = 0;
-        ++m_opSeq; m_interacting = false; if (m_loadWatchdog) m_loadWatchdog->Stop();
-        SetLoading(false); CancelPendingFirstNav();   // 同 NewTab/RestoreTab
         m_navStack.clear(); m_navIndex = -1; m_currentUrl.clear(); m_currentTitle.clear(); m_pageScale = 1.0f;
         UpdateTabCount();
         NavigateTo(ref new String(g_homeUrl.c_str()), true);
