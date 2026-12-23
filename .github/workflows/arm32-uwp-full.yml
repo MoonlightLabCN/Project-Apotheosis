@@ -2,16 +2,27 @@ name: Full ARM32 UWP AppX
 
 on:
   push:
-    branches: [codex/arm32-uwp-runner-experiment]
+    branches: [dev/apotheosis-mobilecore-preview]
     paths:
       - '.github/workflows/arm32-uwp-full.yml'
       - '.github/scripts/apotheosis-*'
       - 'harness/**'
       - 'port/**'
+      - 'patches/**'
       - 'wk-winuwp.patch'
+  workflow_dispatch:
+    inputs:
+      publish_preview:
+        description: 'Publish the verified artifact as a GitHub prerelease'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+
+concurrency:
+  group: apotheosis-arm32-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -39,17 +50,15 @@ jobs:
             C:/vcpkg/installed
             C:/vcpkg/downloads
             ~/AppData/Local/vcpkg/archives
-          key: apotheosis-host-deps-v1-${{ env.APO_VCPKG_COMMIT }}
+          key: apotheosis-host-deps-v2-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/.github/scripts/apotheosis-dependencies.ps1') }}
 
-      - name: Restore WebKit build cache
+      - uses: actions/cache/restore@v4
         id: webkit-cache
-        uses: actions/cache/restore@v4
         with:
           path: |
             Apotheosis/WebKit
             Apotheosis/build-clang-gpu
-          key: apotheosis-webkit-v2-${{ env.APO_WEBKIT_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake') }}-${{ github.run_id }}
-          restore-keys: apotheosis-webkit-v2-${{ env.APO_WEBKIT_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake') }}-
+          key: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
 
       - name: Provision the ARM32 headers, import libraries and assets
         shell: pwsh
@@ -64,7 +73,7 @@ jobs:
             C:/vcpkg/installed
             C:/vcpkg/downloads
             ~/AppData/Local/vcpkg/archives
-          key: apotheosis-host-deps-v1-${{ env.APO_VCPKG_COMMIT }}
+          key: apotheosis-host-deps-v2-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/.github/scripts/apotheosis-dependencies.ps1') }}
 
       - name: Fetch and patch the pinned WebKit sources
         shell: pwsh
@@ -73,16 +82,23 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           if (Test-Path WebKit/.git) {
-            git -C WebKit rev-parse HEAD
-            return
+            git -C WebKit reset --hard $env:APO_WEBKIT_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw 'Cached WebKit source could not be reset to the pinned commit.' }
+            git -C WebKit clean -fdx
+            if ($LASTEXITCODE -ne 0) { throw 'Cached WebKit source could not be cleaned.' }
+          } else {
+            git -c core.longpaths=true clone --depth 1 --filter=blob:none --no-checkout --branch webkitgtk-2.54.0 https://github.com/WebKit/WebKit.git WebKit
+            if ($LASTEXITCODE -ne 0) { throw 'WebKit clone failed.' }
           }
-          git -c core.longpaths=true clone --depth 1 --filter=blob:none --no-checkout --branch webkitgtk-2.54.0 https://github.com/WebKit/WebKit.git WebKit
           git -C WebKit config core.longpaths true
           git -C WebKit sparse-checkout set Source Tools
           git -C WebKit checkout --detach $env:APO_WEBKIT_COMMIT
+          if ($LASTEXITCODE -ne 0) { throw 'WebKit checkout failed.' }
           $patch = Join-Path (Get-Location) 'wk-winuwp.patch'
           git -C WebKit apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'wk-winuwp.patch does not apply cleanly.' }
           git -C WebKit apply --whitespace=nowarn $patch
+          if ($LASTEXITCODE -ne 0) { throw 'wk-winuwp.patch failed to apply.' }
           $media = Join-Path (Get-Location) 'patches/2026-10-09-winuwp-media-mf.patch'
           $mediaPaths = @(
             '--include=Source/WebCore/PAL/pal/PlatformWinUWP.cmake',
@@ -91,12 +107,21 @@ jobs:
             '--include=Source/WebCore/platform/graphics/win/WinUWPMediaBridge.h'
           )
           git -C WebKit apply --check @mediaPaths $media
+          if ($LASTEXITCODE -ne 0) { throw 'The media patch does not apply cleanly.' }
           git -C WebKit apply --whitespace=nowarn @mediaPaths $media
+          if ($LASTEXITCODE -ne 0) { throw 'The media patch failed to apply.' }
           @'
           # Apotheosis: register the existing AppContainer media backend on the 2.54 base.
           list(APPEND WebCore_SOURCES platform/graphics/win/MediaPlayerPrivateWinUWP.cpp)
           list(APPEND WebCore_PRIVATE_FRAMEWORK_HEADERS platform/graphics/win/WinUWPMediaBridge.h)
           '@ | Add-Content WebKit/Source/WebCore/PlatformWinUWP.cmake
+          foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch', 'apotheosis-webkit-assertions.patch', 'apotheosis-webkit-jit-link.patch') {
+            $extra = Join-Path (Get-Location) ".github/scripts/$patchName"
+            git -C WebKit apply --check $extra
+            if ($LASTEXITCODE -ne 0) { throw "$patchName does not apply cleanly." }
+            git -C WebKit apply --whitespace=nowarn $extra
+            if ($LASTEXITCODE -ne 0) { throw "$patchName failed to apply." }
+          }
 
       - name: Compile ARM32 SQLite
         shell: pwsh
@@ -105,17 +130,15 @@ jobs:
 
       - name: Check the completed WebKit cache
         id: engine-cache
-        if: endsWith(steps.webkit-cache.outputs.cache-matched-key, '-46213501947')
+        if: steps.webkit-cache.outputs.cache-hit == 'true'
         shell: pwsh
         working-directory: Apotheosis
+        env:
+          APO_CACHE_KEY: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
         run: |
-          $files = @('wk-winuwp.patch', 'patches/2026-10-09-winuwp-media-mf.patch',
-              'port/Toolchain-ARM32-UWP-clang.cmake', 'port/clang-cl-arm-shim.h',
-              '.github/scripts/apotheosis-webkit-jit.patch',
-              '.github/scripts/apotheosis-webkit-runtime.patch', '.github/scripts/apotheosis-webkit-assertions.patch',
-              '.github/scripts/apotheosis-webkit-jit-link.patch')
-          git diff --quiet a598123 HEAD -- @files
-          if ($LASTEXITCODE -ne 0) { exit 0 }
+          $stamp = 'build-clang-gpu/apotheosis-cache-key.txt'
+          if (-not (Test-Path $stamp -PathType Leaf)) { exit 0 }
+          if ((Get-Content $stamp -Raw).Trim() -ne $env:APO_CACHE_KEY) { exit 0 }
           foreach ($path in 'compile_commands.json', 'lib/bmalloc.lib', 'lib/WTF.lib',
               'lib/JavaScriptCore.lib', 'lib/PAL.lib', 'lib/WebCore.lib') {
             if (-not (Test-Path "build-clang-gpu/$path" -PathType Leaf)) { exit 0 }
@@ -127,16 +150,18 @@ jobs:
         id: engine
         shell: pwsh
         working-directory: Apotheosis
+        env:
+          APO_CACHE_KEY: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
         run: ./.github/scripts/apotheosis-build.ps1 -Mode Engine
 
-      - name: Save WebKit progress for retries
-        if: always() && steps.engine.outcome != 'skipped' && steps.engine.outcome != ''
+      - name: Save the completed WebKit cache
+        if: success() && steps.engine.outcome == 'success'
         uses: actions/cache/save@v4
         with:
           path: |
             Apotheosis/WebKit
             Apotheosis/build-clang-gpu
-          key: apotheosis-webkit-v2-${{ env.APO_WEBKIT_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake') }}-${{ github.run_id }}
+          key: apotheosis-webkit-v3-${{ env.APO_WEBKIT_COMMIT }}-${{ env.APO_VCPKG_COMMIT }}-${{ hashFiles('Apotheosis/wk-winuwp.patch', 'Apotheosis/patches/2026-10-09-winuwp-media-mf.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-runtime.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-assertions.patch', 'Apotheosis/.github/scripts/apotheosis-webkit-jit-link.patch', 'Apotheosis/.github/scripts/apotheosis-build.ps1', 'Apotheosis/.github/scripts/apotheosis-driver.py', 'Apotheosis/.github/scripts/apotheosis-runtime.py', 'Apotheosis/.github/scripts/apotheosis-dependencies.ps1', 'Apotheosis/port/Toolchain-ARM32-UWP-clang.cmake', 'Apotheosis/port/resolve-arm32-toolchain.ps1', 'Apotheosis/port/build-harness.ps1') }}
 
       - name: Compile the ARM32 browser driver
         timeout-minutes: 8
@@ -156,6 +181,9 @@ jobs:
         working-directory: Apotheosis
         env:
           APO_PACKAGE_DIR: ${{ runner.temp }}/apotheosis-package
+          APO_SIGNING_PFX_BASE64: ${{ secrets.APO_SIGNING_PFX_BASE64 }}
+          APO_SIGNING_PASSWORD: ${{ secrets.APO_SIGNING_PASSWORD }}
+          APO_TIMESTAMP_URL: ${{ secrets.APO_TIMESTAMP_URL }}
         run: ./.github/scripts/apotheosis-build.ps1 -Mode Sign
 
       - name: Upload the complete signed browser
@@ -177,3 +205,68 @@ jobs:
             Apotheosis/build-clang-gpu/CMakeFiles/CMakeConfigureLog.yaml
           if-no-files-found: ignore
           retention-days: 7
+
+  publish:
+    needs: build
+    if: needs.build.result == 'success' && (github.event_name == 'push' || inputs.publish_preview)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Project-Apotheosis-ARM32-AppX
+          path: artifact
+
+      - name: Create and verify the immutable preview release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version=$(jq -r '.version' artifact/build-metadata.json)
+          sha=$(jq -r '.commit' artifact/build-metadata.json)
+          signing=$(tr -d '\r\n' < artifact/signing-type.txt)
+          test "$sha" = "$GITHUB_SHA"
+          tag="preview-${version}-${GITHUB_RUN_ID}"
+          notes=$(mktemp)
+          cat > "$notes" <<EOF
+          ## Apotheosis ${version} ARM32 preview
+
+          - Commit: \`${sha}\`
+          - Actions run: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          - Signing: \`${signing}\`
+          - Architecture: ARM32 / UWP App Container
+
+          ## Included
+          - Signed AppX and public certificate
+          - ARM VCLibs dependency with provenance
+          - SHA-256 checksums and install notes
+
+          ## Validation boundary
+          CI verifies build, signature, package identity, ARM32 payloads, required assets, and release checksums. It does not prove Lumia runtime, GPU/JIT, website, media, input, or upgrade behavior.
+
+          ## Device tests pending
+          Install/upgrade, cold start, navigation, tabs, long-text IME, network/TLS, GPU/software rendering, media, and background behavior on Lumia 950/950 XL.
+          EOF
+          repo_url="https://github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --tags "$repo_url" "refs/tags/$tag" >/dev/null 2>&1; then
+            tag_sha=$(git ls-remote "$repo_url" "refs/tags/$tag^{}" | cut -f1)
+            test "$tag_sha" = "$sha"
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$sha" \
+              --title "Apotheosis $version ARM32 preview" --notes-file "$notes" \
+              --prerelease --latest=false artifact/*
+          fi
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+            --json tagName,isPrerelease,assets,url > release.json
+          jq -e --arg version "$version" \
+            '.isPrerelease == true and (.assets | any(.name == ("Harness_" + $version + "_ARM.appx")))' \
+            release.json >/dev/null
+          latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          test "$latest_tag" != "$tag"
+          mkdir verified
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir verified
+          (cd verified && sha256sum -c SHA256SUMS.txt)
+          echo "Verified preview release: $(jq -r '.url' release.json)"

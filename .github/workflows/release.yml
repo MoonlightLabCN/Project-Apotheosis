@@ -1,7 +1,8 @@
 name: Release
 
 # 打 tag 即建 release（notes 用 .github/RELEASE_TEMPLATE.md 渲染）。
-# appx/cer 资产不在仓库——按 AGENTS.md 的既有流程从构建机手动附：
+# 稳定版 appx/cer 资产不在仓库——按 AGENTS.md 的既有流程从构建机手动附。
+# 预览版由 arm32-uwp-full.yml 自动发布；不要用 --clobber 覆盖已发布资产。
 #   gh release upload v<VERSION> <appx> <cer> --clobber
 # App 内『检查更新』需要：版本号已升 + release 已建 + appx 已附，三者缺一不可。
 
@@ -62,6 +63,6 @@ jobs:
           {
             echo "### 记得从构建机附上手资产:"
             echo '```'
-            echo "gh release upload $TAG Harness_${ver}_ARM.appx Harness_${ver}_ARM.cer --clobber"
+            echo "gh release upload $TAG Harness_${ver}_ARM.appx Harness_${ver}_ARM.cer"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

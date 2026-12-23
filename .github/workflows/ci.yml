@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [media-mf]
+    branches: [media-mf, dev/apotheosis-mobilecore-preview]
   pull_request:
     branches: [media-mf]
   workflow_dispatch:
@@ -10,8 +10,8 @@ on:
 permissions:
   contents: read
 
-# 本仓库的引擎构建需要 GB 级 WebKit 源码树 + ARM32 UWP 工具链 + 真机，CI 跑不了构建
-# （见 AGENTS.md）。CI 守的是那些"踩过才知道"的纪律——每一项都对应一次真实的事故：
+# 轻量 CI 守工程纪律；完整 ARM32 构建由 arm32-uwp-full.yml 承担。
+# 每一项都对应一次真实的事故：
 #   · ABI 两份头不同步      → 链接/运行时 ABI 不一致（2026-10 实测曾漂移 649 行）
 #   · 非 ASCII 路径         → Ruby 代码生成器 / meson 直接炸
 #   · .ps1 语法错误         → 部署链路在设备在线的那几分钟里才暴露

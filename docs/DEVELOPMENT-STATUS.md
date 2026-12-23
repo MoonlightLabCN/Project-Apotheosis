@@ -17,7 +17,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - Latest successful experiment full build: [run 46215429430](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/46215429430), commit `ed27a54ba53c68d1bcc7429e6d06440fe576fc6c`.
 - Development branch created from `media-mf`; experiment baseline integrated in merge commit `7332b35`.
 - Patch-file whitespace policy committed as `c3cec4ec2b43ecbe95dba812b9d4e2048b82c620`; branch pushed.
-- Current manifest version after integration: `0.8.0.8`. This is not yet a new preview delivery.
+- Current manifest version after integration was `0.8.0.8`; P0 bumps it to `0.9.0.1`, above the observed `0.9.0.0` UX backup.
 
 ## Task ledger
 
@@ -25,7 +25,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 |---|---|---|
 | P0 audit | In progress | Auth, branches, history, PRs, issues, releases, docs, and successful run inspected. CI hardening audit in progress. |
 | P0 branch | Implemented | `dev/apotheosis-mobilecore-preview` exists and tracks the same-named remote branch. |
-| P0 CI/CD | In progress | Existing full workflow restored; trigger, cache, signing, verification, and prerelease automation require hardening. |
+| P0 CI/CD | Implemented, pending CI | Full workflow now targets the dev branch, supports dispatch, uses content-addressed complete caches, verifies patched sources, supports persistent/test signing, deepens package checks, and publishes immutable prereleases. |
 | P0 docs | In progress | SPEC copied; this status file added. |
 | P0 baseline preview | Pending | Must build the exact hardened development SHA, verify signature/package/assets, and publish a prerelease. |
 | P1-P6 | Pending | Execute incrementally after P0 baseline delivery. |
@@ -34,12 +34,22 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 
 - Latest stable tag observed: `v0.8.0.6`.
 - Existing prerelease backups: `backup-0.8.0.9-20261101`, `ux-backup-0.9.0.0-20261101`.
-- Manifest versions in those backup packages still need to be read before selecting the next preview version.
+- Backup manifests read from the actual AppX payloads: `0.8.0.9` and `0.9.0.0`; both preserve `EdgeHTMLReborn.Harness`, Publisher `CN=EdgeHTMLReborn`, ARM, and minimum OS `14393`.
+- Selected next preview version: `0.9.0.1`.
 
 ## Blockers and maintainer-only items
 
 - Persistent trusted signing PFX/password are not present in the repository. Until securely configured, previews must be clearly marked test-signed and cannot be claimed as verified in-place upgrades.
 - Real-device behavior, GPU/JIT execution, website compatibility, OAuth account interaction, and upgrade installation require maintainer/device validation.
+
+## Local validation before P0 CI run
+
+- `actionlint` passed for all workflows.
+- All 162 tracked PowerShell files parsed successfully with PowerShell 7.4.6.
+- Both Python CI scripts passed `py_compile`.
+- Workflow YAML parsed successfully.
+- `git diff --check` passed.
+- These checks do not replace the Windows ARM32 build or Lumia runtime tests.
 
 ## Delivery log
 

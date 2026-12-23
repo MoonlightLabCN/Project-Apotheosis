@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $ProgressPreference = 'SilentlyContinue'
 $root = (Get-Location).Path
-$toolchain = & .\port\resolve-arm32-toolchain.ps1
+$toolchain = & .\port\resolve-arm32-toolchain.ps1 -Strict
 $msvc = $toolchain.MSVCRoot
 $sdk = $toolchain.SdkRoot
 $version = $toolchain.SdkVersion
@@ -48,13 +48,9 @@ if ($Mode -eq 'Engine') {
     }
     foreach ($patchName in 'apotheosis-webkit-jit.patch', 'apotheosis-webkit-runtime.patch', 'apotheosis-webkit-assertions.patch', 'apotheosis-webkit-jit-link.patch') {
         $patch = Join-Path $PSScriptRoot $patchName
-        $patchApplied = & {
-            $PSNativeCommandUseErrorActionPreference = $false
-            git -C WebKit apply --reverse --check $patch 2>$null
-            $LASTEXITCODE -eq 0
-        }
-        if (-not $patchApplied) {
-            git -C WebKit apply $patch
+        git -C WebKit apply --reverse --check $patch
+        if ($LASTEXITCODE -ne 0) {
+            throw "Required WebKit patch is not applied exactly once: $patchName"
         }
     }
 
@@ -89,6 +85,9 @@ add_dependencies(LLIntOffsetsExtractor bmalloc_CopyHeaders)
     )
     cmake @arguments 2>&1 | Tee-Object "$root\configure-winuwp.log"
     cmake --build $build --target WebCore --parallel 2 2>&1 | Tee-Object "$root\build-webkit.log"
+    if ($env:APO_CACHE_KEY) {
+        Set-Content -Encoding ascii -NoNewline (Join-Path $build 'apotheosis-cache-key.txt') $env:APO_CACHE_KEY
+    }
     return
 }
 
@@ -113,49 +112,135 @@ $appx = Join-Path $env:APO_PACKAGE_DIR "$packageName.appx"
 Copy-Item $package.FullName $appx
 $cerFile = Join-Path $env:APO_PACKAGE_DIR "$packageName.cer"
 $pfxFile = Join-Path $env:RUNNER_TEMP 'apotheosis-build-key.pfx'
-$password = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
-$key = [System.Security.Cryptography.RSA]::Create(2048)
+$certificate = $null
+$key = $null
+$signingType = 'test-signed'
+$persistentSigning = -not [string]::IsNullOrWhiteSpace($env:APO_SIGNING_PFX_BASE64)
 try {
-    $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-        [string]$identity.Publisher, $key, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
-        [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
-    $request.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
-        [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature, $true))
-    $purposes = [System.Security.Cryptography.OidCollection]::new()
-    [void]$purposes.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
-    $request.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new(
-        $purposes, $true))
-    $now = [DateTimeOffset]::UtcNow
-    $certificate = $request.CreateSelfSigned($now.AddMinutes(-5), $now.AddYears(1))
-    try {
+    if ($persistentSigning) {
+        if ([string]::IsNullOrWhiteSpace($env:APO_SIGNING_PASSWORD)) {
+            throw 'APO_SIGNING_PASSWORD is required with APO_SIGNING_PFX_BASE64.'
+        }
+        [IO.File]::WriteAllBytes($pfxFile, [Convert]::FromBase64String($env:APO_SIGNING_PFX_BASE64))
+        $password = $env:APO_SIGNING_PASSWORD
+        $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new(
+            $pfxFile, $password, [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+        if ($certificate.Subject -ne [string]$identity.Publisher) {
+            throw "Signing certificate subject '$($certificate.Subject)' does not match manifest Publisher '$($identity.Publisher)'."
+        }
+        $signingType = 'persistent'
+    } else {
+        $password = [Convert]::ToHexString([System.Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+        $key = [System.Security.Cryptography.RSA]::Create(2048)
+        $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+            [string]$identity.Publisher, $key, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+            [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+        $request.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+            [System.Security.Cryptography.X509KeyUsageFlags]::DigitalSignature, $true))
+        $purposes = [System.Security.Cryptography.OidCollection]::new()
+        [void]$purposes.Add([System.Security.Cryptography.Oid]::new('1.3.6.1.5.5.7.3.3'))
+        $request.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new(
+            $purposes, $true))
+        $now = [DateTimeOffset]::UtcNow
+        $certificate = $request.CreateSelfSigned($now.AddMinutes(-5), $now.AddYears(1))
         [IO.File]::WriteAllBytes($cerFile, $certificate.Export('Cert'))
         [IO.File]::WriteAllBytes($pfxFile, $certificate.Export('Pfx', $password))
-    } finally {
-        $certificate.Dispose()
     }
-    & "$sdkTools\signtool.exe" sign /fd SHA256 /f $pfxFile /p $password $appx
+    $signArguments = @('sign', '/fd', 'SHA256', '/f', $pfxFile, '/p', $password)
+    if (-not [string]::IsNullOrWhiteSpace($env:APO_TIMESTAMP_URL)) {
+        $signArguments += @('/tr', $env:APO_TIMESTAMP_URL, '/td', 'SHA256')
+    }
+    $signArguments += $appx
+    & "$sdkTools\signtool.exe" @signArguments
+    if ($LASTEXITCODE -ne 0) { throw "SignTool failed with $LASTEXITCODE" }
 } finally {
-    $key.Dispose()
+    if ($certificate) { $certificate.Dispose() }
+    if ($key) { $key.Dispose() }
     Remove-Item -LiteralPath $pfxFile -ErrorAction SilentlyContinue
 }
 certutil.exe -f -addstore Root $cerFile
 & "$sdkTools\signtool.exe" verify /pa /v $appx
-& "$sdkTools\makeappx.exe" unpack /p $appx /d "$env:RUNNER_TEMP\apotheosis-unpacked" /o
-[xml]$packed = Get-Content "$env:RUNNER_TEMP\apotheosis-unpacked\AppxManifest.xml" -Raw
-if ($packed.Package.Identity.ProcessorArchitecture -ne 'arm' -or $packed.Package.Identity.Version -ne $identity.Version) {
-    throw 'The built package does not match the requested version and architecture'
+if ($LASTEXITCODE -ne 0) { throw "SignTool verification failed with $LASTEXITCODE" }
+$unpacked = Join-Path $env:RUNNER_TEMP 'apotheosis-unpacked'
+if (Test-Path $unpacked) { Remove-Item -LiteralPath $unpacked -Recurse -Force }
+& "$sdkTools\makeappx.exe" unpack /p $appx /d $unpacked /o
+if ($LASTEXITCODE -ne 0) { throw "MakeAppx unpack failed with $LASTEXITCODE" }
+[xml]$packed = Get-Content "$unpacked\AppxManifest.xml" -Raw
+if ($packed.Package.Identity.Name -ne $identity.Name -or
+    $packed.Package.Identity.Publisher -ne $identity.Publisher -or
+    $packed.Package.Identity.ProcessorArchitecture -ne 'arm' -or
+    $packed.Package.Identity.Version -ne $identity.Version) {
+    throw 'The packed package identity does not match the source manifest.'
 }
-foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt') {
-    if (-not (Test-Path "$env:RUNNER_TEMP\apotheosis-unpacked\$asset" -PathType Leaf)) {
+$phone = $packed.SelectSingleNode("//*[local-name()='PhoneIdentity']")
+$sourcePhone = $manifest.SelectSingleNode("//*[local-name()='PhoneIdentity']")
+if (-not $phone -or -not $sourcePhone -or
+    $phone.PhoneProductId -ne $sourcePhone.PhoneProductId -or
+    $phone.PhonePublisherId -ne $sourcePhone.PhonePublisherId) {
+    throw 'The packed phone identity does not match the source manifest.'
+}
+$targetFamily = $packed.SelectSingleNode("//*[local-name()='TargetDeviceFamily']")
+$sourceFamily = $manifest.SelectSingleNode("//*[local-name()='TargetDeviceFamily']")
+if (-not $targetFamily -or $targetFamily.MinVersion -ne $sourceFamily.MinVersion) {
+    throw 'The packed minimum OS version does not match the source manifest.'
+}
+$vclibs = $packed.SelectSingleNode("//*[local-name()='PackageDependency' and @Name='Microsoft.VCLibs.140.00']")
+if (-not $vclibs -or $vclibs.Publisher -ne 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US') {
+    throw 'The required ARM VCLibs dependency is missing or changed.'
+}
+foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt', 'WebCoreDriver-gpu.dll') {
+    if (-not (Test-Path "$unpacked\$asset" -PathType Leaf)) {
         throw "Missing packaged asset $asset"
     }
 }
-$payload = Join-Path $env:RUNNER_TEMP 'apotheosis-unpacked\Harness.exe'
-$pe = [IO.File]::ReadAllBytes($payload)
-$peOffset = [BitConverter]::ToInt32($pe, 0x3c)
-if ([BitConverter]::ToUInt16($pe, $peOffset + 4) -ne 0x1c4 -or $pe.Length -lt 10MB) {
-    throw 'The package does not contain the ARM32 browser engine and host'
+$payloads = @(Get-ChildItem -LiteralPath $unpacked -Recurse -File | Where-Object { $_.Extension -in '.exe', '.dll' })
+if (-not $payloads.Count) { throw 'The package contains no executable payloads.' }
+foreach ($payload in $payloads) {
+    $pe = [IO.File]::ReadAllBytes($payload.FullName)
+    if ($pe.Length -lt 64) { throw "Invalid PE payload: $($payload.Name)" }
+    $peOffset = [BitConverter]::ToInt32($pe, 0x3c)
+    if ($peOffset -lt 0 -or $peOffset + 6 -gt $pe.Length -or [BitConverter]::ToUInt16($pe, $peOffset + 4) -ne 0x1c4) {
+        throw "Non-ARM32 PE payload: $($payload.Name)"
+    }
 }
-Get-FileHash $appx, $cerFile | ForEach-Object { '{0}  {1}' -f $_.Hash.ToLowerInvariant(), (Split-Path $_.Path -Leaf) } |
+if ((Get-Item "$unpacked\Harness.exe").Length -lt 10MB) {
+    throw 'The package does not contain the full ARM32 browser host.'
+}
+$publicCertificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($cerFile)
+$certificateHash = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($publicCertificate.RawData)).ToLowerInvariant()
+$publicCertificate.Dispose()
+Set-Content -Encoding ascii (Join-Path $env:APO_PACKAGE_DIR 'signing-type.txt') $signingType
+Set-Content -Encoding ascii (Join-Path $env:APO_PACKAGE_DIR 'certificate-sha256.txt') $certificateHash
+$vclibsSource = Join-Path $env:RUNNER_TEMP 'apotheosis-vclibs\Microsoft.VCLibs.arm.14.00.appx'
+if (-not (Test-Path $vclibsSource -PathType Leaf)) { throw 'Verified ARM VCLibs dependency was not staged.' }
+Copy-Item $vclibsSource (Join-Path $env:APO_PACKAGE_DIR 'Microsoft.VCLibs.arm.14.00.appx')
+$vclibsProvenance = Join-Path $env:RUNNER_TEMP 'apotheosis-vclibs\provenance.json'
+if (Test-Path $vclibsProvenance) { Copy-Item $vclibsProvenance (Join-Path $env:APO_PACKAGE_DIR 'vclibs-provenance.json') }
+$installNotes = @"
+Apotheosis $($identity.Version) ARM32 preview
+Signing: $signingType
+Certificate SHA-256: $certificateHash
+
+Install the AppX together with Microsoft.VCLibs.arm.14.00.appx when the device does not already have the dependency.
+Test-signed packages require trusting the included public certificate on the device and may not upgrade an existing differently-signed installation.
+This package was built and verified in CI. Lumia runtime, GPU/JIT, website, media, input, and upgrade behavior still require device validation.
+"@
+Set-Content -Encoding utf8 (Join-Path $env:APO_PACKAGE_DIR 'INSTALL.txt') $installNotes
+$metadata = [ordered]@{
+    version = $identity.Version
+    commit = $env:GITHUB_SHA
+    run_id = $env:GITHUB_RUN_ID
+    signing_type = $signingType
+    certificate_sha256 = $certificateHash
+    appx_sha256 = (Get-FileHash $appx -Algorithm SHA256).Hash.ToLowerInvariant()
+    architecture = 'arm'
+    msvc = $toolchain.MSVCVersion
+    sdk = $toolchain.SdkVersion
+    clang_cl = (& $toolchain.ClangCl --version | Select-Object -First 1)
+    lld_link = (& $toolchain.LldLink --version | Select-Object -First 1)
+}
+$metadata | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $env:APO_PACKAGE_DIR 'build-metadata.json')
+Get-ChildItem -LiteralPath $env:APO_PACKAGE_DIR -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name |
+    ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name } |
     Set-Content -Encoding ascii (Join-Path $env:APO_PACKAGE_DIR 'SHA256SUMS.txt')
-Write-Host "Verified $packageName.appx, ARM32, $((Get-Item $appx).Length) bytes."
+Write-Host "Verified $packageName.appx, ARM32, $signingType, $((Get-Item $appx).Length) bytes."

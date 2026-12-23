@@ -5,6 +5,22 @@ Version numbers are the packaging counter the work was tested under on a
 Lumia 950 (Windows 10 Mobile 15254.603); the app manifest carries the
 project's own version.
 
+## 0.9.0.1 (2026-12-24) — P0 reproducible ARM32 preview pipeline
+
+### Build and release
+
+- Moved the full ARM32 UWP workflow to the dedicated `dev/apotheosis-mobilecore-preview` branch and added manual dispatch.
+- Replaced run-ID and partial caches with content-addressed WebKit caches covering patches, scripts, toolchain files, and pinned dependencies.
+- Made cached WebKit source reset to the pinned commit and reapply every patch before reuse.
+- Added strict ARM32 MSVC selection for CI instead of silently falling back to another ABI.
+- Added persistent signing-secret support with Publisher validation; random self-signing remains an explicitly labeled test-signed fallback.
+- Expanded package verification to identity, phone identity, minimum OS, VCLibs, required assets, and every packaged EXE/DLL architecture.
+- Added automated immutable GitHub prereleases with AppX, public certificate, ARM VCLibs, provenance, install notes, metadata, and SHA-256 verification.
+
+### Validation boundary
+
+- This entry records build/release automation work. Lumia runtime, upgrade, GPU/JIT, website, media, and input behavior remain device-test items.
+
 
 ## 0.8.0.0 (2026-10-20) — 最终发布准备
 

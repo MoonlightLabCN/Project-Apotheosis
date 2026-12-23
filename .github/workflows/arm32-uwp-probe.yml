@@ -2,7 +2,7 @@ name: ARM32 UWP runner experiment
 
 on:
   push:
-    branches: [codex/arm32-uwp-runner-experiment]
+    branches: [dev/apotheosis-mobilecore-preview]
 
 permissions:
   contents: read
