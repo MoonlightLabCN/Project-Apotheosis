@@ -19,6 +19,8 @@ int main()
         { L"https://example.com", false, true, State::Secure },
         { L"https://example.com", true, false, State::Pending },
         { L"https://example.com", false, false, State::Failed },
+        { L"HTTPS://example.com", false, true, State::Secure },
+        { L"HTTPS://example.com", false, false, State::Failed },
         { L"http://example.com", false, true, State::Insecure },
         { L"http://example.com", false, false, State::Insecure },
         { L"file:///local.html", false, true, State::Neutral },
