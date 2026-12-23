@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 
 
 port = Path("port/WebCoreDriver.h").read_text(encoding="utf-8")
@@ -25,7 +26,8 @@ for needle in (
     if needle not in driver:
         raise SystemExit(f"IME range implementation missing: {needle}")
 
-if 'Version="0.9.0.4"' not in manifest:
+version = tuple(map(int, re.search(r'Version="(\d+)\.(\d+)\.(\d+)\.(\d+)"', manifest).groups()))
+if version < (0, 9, 0, 4):
     raise SystemExit("IME range ABI change requires AppX version 0.9.0.4")
 
 print("IME range editing ABI checks passed")

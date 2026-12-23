@@ -45,6 +45,7 @@ namespace Harness {
     };
 
     struct Tab {
+        unsigned long long id { 0 };
         std::vector<std::wstring> navStack;
         int navIndex { -1 };
         std::wstring currentUrl { L"about:home" };
@@ -189,6 +190,7 @@ namespace Harness {
         void NewTab();
         void CloseTab(int i);
         void SwitchTab(int i);
+        int FindTabIndexById(unsigned long long id) const;
         void UpdateTabCount();
         // Apotheosis: 标签切换快照。
         void CaptureActiveTabSnapshot();  // 把当前会话最后一帧读回,存进**离开**的那个标签(引擎线程,异步)
@@ -672,6 +674,7 @@ namespace Harness {
         // 标签集合(Mode A:仅活动标签有引擎会话)。
         std::vector<Tab> m_tabs;
         int m_activeTab { 0 };
+        unsigned long long m_nextTabId { 1 };
         bool m_gpuOn { false };       // GPU 合成是否已开(一次性;引擎侧 g_gpuActive 无 teardown,重启回软件)
         bool m_gpuPresent { false };  // GPU 直呈现模式(合成直接画到 GpuPanel,省 readback+blit)
         bool m_gpuDefault { true };   // 默认启用 GPU(设置可关;启动后首个网络页加载完自动开)
