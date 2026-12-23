@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <ppltasks.h>
 #include <collection.h>
+#include <windows.data.json.h>
 
 using namespace Harness;
 using namespace Platform;
@@ -803,6 +804,8 @@ void MainPage::FlushCookiesForSuspend(Windows::ApplicationModel::SuspendingDefer
     // Apotheosis (review 2026-09-04 item 3): suspend is the last edge that can swallow a
     //   manipulation whole. VisibilityChanged normally fires first, but nothing guarantees it.
     EndGesture(GestureEnd::Suspend);
+    SaveActiveTab();
+    SaveTabs();
     // Apotheosis (review 2026-09-04 item 4): the deferral is completed HERE, on the UI thread,
     //   either when the engine's flush comes back or when a 2 s guard timer fires - whichever is
     //   first. It used to be completed from inside the engine job, so an engine that was mid-load
@@ -1376,8 +1379,8 @@ MainPage::MainPage()
     // OOBE:从没存过 lang(全新安装)→ 弹首启选语言浮层;否则按已选语言应用(英文则翻译整个界面)。
     if (!m_langSet) { if (OobePanel) OobePanel->Visibility = Windows::UI::Xaml::Visibility::Visible; }
     else { ApplyLanguage(); }
-    // 初始化标签集合:活动标签的实时状态用全局成员表示,此处占位 1 个(首次导航填充其全局状态)。
-    { Tab t0; t0.id = m_nextTabId++; t0.currentUrl = g_homeUrl; m_tabs.push_back(t0); m_activeTab = 0; }
+    // 普通标签持久化:只恢复元数据,活动页在下面发起一次导航;其余标签保持 queued。
+    LoadTabs();
     UpdateTabCount();
     // GPU 崩溃环路保护:上次自动开 GPU 没干净返回(标记残留)→ 这次别再默认开,并持久化关掉(避免每次启动即崩)。
     {
@@ -1712,7 +1715,18 @@ MainPage::MainPage()
             } catch (...) {}
         });
     } else {
-        std::wstring firstUrl = testUrl.empty() ? g_homeUrl : testUrl;   // 主页(设置可改)/ 测试钩子
+        std::wstring firstUrl = testUrl;
+        bool pushFirstHistory = !testUrl.empty();
+        if (firstUrl.empty() && !m_tabs.empty()) {
+            const Tab& active = m_tabs[m_activeTab];
+            m_navStack = active.navStack;
+            m_navIndex = active.navIndex;
+            m_currentUrl = active.currentUrl;
+            m_currentTitle = active.currentTitle;
+            if (active.viewport.scale > 0.0f) m_pageScale = active.viewport.scale;
+            firstUrl = active.currentUrl;
+        }
+        if (firstUrl.empty()) firstUrl = g_homeUrl;   // 主页(设置可改)/ 测试钩子
         // Apotheosis (M4): 启动只加载一次页面。原流程 = 软件加载首页 → OnNavDone 自动 EnableGpu →
         //   EnableGpu 成功后重载同一页(引擎侧 setAcceleratedCompositingEnabled/setForceCompositingMode
         //   只在 buildSession 里按 g_gpuActive 生效,见 port\WebCoreDriver.cpp:1357-1358,故会话建好后
@@ -1722,7 +1736,7 @@ MainPage::MainPage()
         //   about:home 不走这条:它无会话/无合成,且直呈现下 PresentSoftwareFrame 会跳过贴图 → 保持原行为。
         if (m_gpuDefault && !firstUrl.empty() && firstUrl != L"about:home") {
             m_pendingFirstNav = firstUrl;
-            m_pendingFirstNavPush = true;
+            m_pendingFirstNavPush = pushFirstHistory;
             // 真机实测(第一版):GpuPanel 的 Loaded 从未到达 → 启动落到兜底定时器 → 又变回两次加载。
             //   原因:Visibility=Collapsed 的元素不参与 measure/arrange,既不 Loaded 也不 SizeChanged。
             //   故这里就把面板设为可见(第一帧 GPU 内容前它是透明的,盖在 RenderImage 上不影响软件路径)。
@@ -1736,7 +1750,7 @@ MainPage::MainPage()
             ArmStartupNavTimer();
             HookGpuPanelForStartup();
         } else {
-            NavigateTo(ref new String(firstUrl.c_str()), true);
+            NavigateTo(ref new String(firstUrl.c_str()), pushFirstHistory);
         }
     }
 }
@@ -2370,6 +2384,137 @@ void MainPage::SaveBookmarks() { std::wstring d = LocalStateDir(); if (!d.empty(
 void MainPage::SaveHistory()   { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\history.tsv", m_historyList); }
 void MainPage::SaveDownloads() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\downloads.tsv", m_downloads); }
 
+static constexpr size_t kMaxPersistedTabs = 12;
+static constexpr size_t kMaxPersistedNavEntries = 12;
+static constexpr size_t kMaxPersistedUrlLength = 384;
+static constexpr size_t kMaxPersistedTitleLength = 192;
+static constexpr size_t kMaxTabsFileBytes = 96 * 1024;
+
+static std::wstring ClampPersistedTabText(const std::wstring& text, size_t limit)
+{
+    if (text.size() <= limit) return text;
+    size_t end = limit;
+    if (end > 0 && text[end - 1] >= 0xd800 && text[end - 1] <= 0xdbff) --end;
+    return text.substr(0, end);
+}
+
+void MainPage::SaveTabs()
+{
+    using Windows::Data::Json::JsonArray;
+    using Windows::Data::Json::JsonObject;
+    using Windows::Data::Json::JsonValue;
+    std::wstring dir = LocalStateDir();
+    if (dir.empty() || m_tabs.empty()) return;
+    try {
+        auto root = ref new JsonObject();
+        root->SetNamedValue("schema", JsonValue::CreateNumberValue(1));
+        const size_t count = m_tabs.size() < kMaxPersistedTabs ? m_tabs.size() : kMaxPersistedTabs;
+        const int persistedActive = m_activeTab >= 0 && static_cast<size_t>(m_activeTab) >= count ? 0 : m_activeTab;
+        root->SetNamedValue("activeTab", JsonValue::CreateNumberValue(persistedActive));
+        auto tabs = ref new JsonArray();
+        for (size_t i = 0; i < count; ++i) {
+            const size_t sourceIndex = persistedActive == 0 && static_cast<size_t>(m_activeTab) >= count && i == 0
+                ? static_cast<size_t>(m_activeTab) : i;
+            if (sourceIndex >= m_tabs.size()) continue;
+            const Tab& tab = m_tabs[sourceIndex];
+            auto item = ref new JsonObject();
+            item->SetNamedValue("url", JsonValue::CreateStringValue(ref new String(
+                ClampPersistedTabText(tab.currentUrl, kMaxPersistedUrlLength).c_str())));
+            item->SetNamedValue("title", JsonValue::CreateStringValue(ref new String(
+                ClampPersistedTabText(tab.currentTitle, kMaxPersistedTitleLength).c_str())));
+            auto nav = ref new JsonArray();
+            const size_t navCount = tab.navStack.size() < kMaxPersistedNavEntries ? tab.navStack.size() : kMaxPersistedNavEntries;
+            for (size_t n = 0; n < navCount; ++n)
+                nav->Append(JsonValue::CreateStringValue(ref new String(
+                    ClampPersistedTabText(tab.navStack[n], kMaxPersistedUrlLength).c_str())));
+            item->SetNamedValue("nav", nav);
+            int navIndex = tab.navIndex;
+            if (navIndex >= static_cast<int>(navCount)) navIndex = static_cast<int>(navCount) - 1;
+            if (navIndex < -1) navIndex = -1;
+            item->SetNamedValue("navIndex", JsonValue::CreateNumberValue(navIndex));
+            item->SetNamedValue("scale", JsonValue::CreateNumberValue(tab.viewport.scale));
+            item->SetNamedValue("scrollX", JsonValue::CreateNumberValue(tab.viewport.scrollX));
+            item->SetNamedValue("scrollY", JsonValue::CreateNumberValue(tab.viewport.scrollY));
+            tabs->Append(item);
+        }
+        root->SetNamedValue("tabs", tabs);
+        std::string payload = WideToUtf8(std::wstring(root->Stringify()->Data()));
+        if (payload.size() > kMaxTabsFileBytes) return;
+        const std::wstring finalPath = dir + L"\\tabs.json";
+        const std::wstring tempPath = dir + L"\\tabs.json.tmp";
+        {
+            std::ofstream output(WideToUtf8(tempPath), std::ios::binary | std::ios::trunc);
+            if (!output) return;
+            output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            output.flush();
+            if (!output) return;
+        }
+        if (!MoveFileExW(tempPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tempPath.c_str());
+    } catch (...) {}
+}
+
+void MainPage::LoadTabs()
+{
+    using Windows::Data::Json::JsonObject;
+    using Windows::Data::Json::JsonValueType;
+    m_tabs.clear();
+    m_nextTabId = 1;
+    std::wstring dir = LocalStateDir();
+    if (!dir.empty()) {
+        try {
+            std::ifstream input(WideToUtf8(dir + L"\\tabs.json"), std::ios::binary | std::ios::ate);
+            if (input) {
+                const std::streamsize size = input.tellg();
+                if (size > 0 && size <= static_cast<std::streamsize>(kMaxTabsFileBytes)) {
+                    input.seekg(0);
+                    std::string payload(static_cast<size_t>(size), '\0');
+                    input.read(payload.data(), size);
+                    auto root = JsonObject::Parse(ref new String(Utf8ToWide(payload).c_str()));
+                    if (root->GetNamedNumber("schema") == 1) {
+                        auto tabs = root->GetNamedArray("tabs");
+                        const unsigned int count = tabs->Size < kMaxPersistedTabs ? tabs->Size : static_cast<unsigned int>(kMaxPersistedTabs);
+                        for (unsigned int i = 0; i < count; ++i) {
+                            try {
+                                auto value = tabs->GetAt(i);
+                                if (value->ValueType != JsonValueType::Object) continue;
+                                auto item = value->GetObject();
+                                Tab tab;
+                                tab.id = m_nextTabId++;
+                                tab.currentUrl = ClampPersistedTabText(std::wstring(item->GetNamedString("url")->Data()), kMaxPersistedUrlLength);
+                                if (tab.currentUrl.empty()) continue;
+                                tab.currentTitle = ClampPersistedTabText(std::wstring(item->GetNamedString("title")->Data()), kMaxPersistedTitleLength);
+                                if (item->HasNamedValue("nav")) {
+                                    auto nav = item->GetNamedArray("nav");
+                                    const unsigned int navCount = nav->Size < kMaxPersistedNavEntries ? nav->Size : static_cast<unsigned int>(kMaxPersistedNavEntries);
+                                    for (unsigned int n = 0; n < navCount; ++n)
+                                        tab.navStack.push_back(ClampPersistedTabText(std::wstring(nav->GetAt(n)->GetString()->Data()), kMaxPersistedUrlLength));
+                                }
+                                if (tab.navStack.empty()) tab.navStack.push_back(tab.currentUrl);
+                                tab.navIndex = static_cast<int>(item->GetNamedNumber("navIndex"));
+                                if (tab.navIndex >= static_cast<int>(tab.navStack.size())) tab.navIndex = static_cast<int>(tab.navStack.size()) - 1;
+                                if (tab.navIndex < -1) tab.navIndex = -1;
+                                tab.viewport.scale = static_cast<float>(item->GetNamedNumber("scale"));
+                                tab.viewport.scrollX = static_cast<int>(item->GetNamedNumber("scrollX"));
+                                tab.viewport.scrollY = static_cast<int>(item->GetNamedNumber("scrollY"));
+                                m_tabs.push_back(tab);
+                            } catch (...) {}
+                        }
+                        m_activeTab = static_cast<int>(root->GetNamedNumber("activeTab"));
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+    if (m_tabs.empty()) {
+        Tab tab;
+        tab.id = m_nextTabId++;
+        tab.currentUrl = g_homeUrl;
+        m_tabs.push_back(tab);
+    }
+    if (m_activeTab < 0 || m_activeTab >= static_cast<int>(m_tabs.size())) m_activeTab = 0;
+}
+
 void MainPage::AddHistory(const std::wstring& url, const std::wstring& title)
 {
     if (url.empty() || url == L"about:home") return;
@@ -2802,6 +2947,8 @@ void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk, boo
     // 默认缩放:有会话且默认非 100% 时,按新尺度重栅格(复用捏合提交路径)。
     if (m_sessionActive && !restoredZoom && m_defaultZoom != 100)
         PinchCommit(m_defaultZoom / 100.0f, kW / 2, kH / 2);
+    SaveActiveTab();
+    SaveTabs();
     (void)ok;
 }
 
@@ -6787,11 +6934,13 @@ void MainPage::CancelPendingLinkMenu(const char* why)
 void MainPage::OpenUrlInBackgroundTab(const std::wstring& url)
 {
     if (url.empty()) return;
+    SaveActiveTab();
     Tab t; t.id = m_nextTabId++;
     t.currentUrl = url;
     t.navStack.push_back(url);   // 新标签的历史起点:该标签内后退无处可去
     t.navIndex = 0;
     m_tabs.push_back(t);
+    SaveTabs();
     UpdateTabCount();
     WriteStage((std::string("ctx action=newtab tabs=") + std::to_string(m_tabs.size())
         + " len=" + std::to_string(url.size())).c_str());
@@ -7969,6 +8118,7 @@ void MainPage::OpenUrlInNewTab(const std::string& url)
     Tab t; t.id = m_nextTabId++; t.currentUrl = wide;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
+    SaveTabs();
     m_navStack.clear(); m_navIndex = -1;
     m_currentUrl.clear(); m_currentTitle.clear();
     m_pageScale = 1.0f;
@@ -8493,6 +8643,7 @@ void MainPage::RestoreTab(int i)
     if (i < 0 || i >= (int)m_tabs.size()) return;
     PrepareTabTransition(false);
     m_activeTab = i;
+    SaveTabs();
     const Tab& t = m_tabs[i];
     m_navStack = t.navStack;
     m_navIndex = t.navIndex;
@@ -8515,6 +8666,7 @@ void MainPage::NewTab()
     Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
+    SaveTabs();
     m_navStack.clear(); m_navIndex = -1;
     m_currentUrl.clear(); m_currentTitle.clear();
     m_pageScale = 1.0f;
@@ -8525,6 +8677,7 @@ void MainPage::NewTab()
 void MainPage::CloseTab(int i)
 {
     if (i < 0 || i >= (int)m_tabs.size()) return;
+    SaveActiveTab();
     bool wasActive = (i == m_activeTab);
     m_tabs.erase(m_tabs.begin() + i);
     if (m_tabs.empty()) {                      // 关到空:留一个主页标签
@@ -8532,6 +8685,7 @@ void MainPage::CloseTab(int i)
         Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
         m_tabs.push_back(t);
         m_activeTab = 0;
+        SaveTabs();
         m_navStack.clear(); m_navIndex = -1; m_currentUrl.clear(); m_currentTitle.clear(); m_pageScale = 1.0f;
         UpdateTabCount();
         NavigateTo(ref new String(g_homeUrl.c_str()), true);
@@ -8539,6 +8693,7 @@ void MainPage::CloseTab(int i)
     }
     if (m_activeTab >= (int)m_tabs.size()) m_activeTab = (int)m_tabs.size() - 1;
     else if (i < m_activeTab) m_activeTab--;   // 索引左移
+    SaveTabs();
     UpdateTabCount();
     if (wasActive) RestoreTab(m_activeTab);    // 关掉的是活动标签 → 载入新活动标签
 }

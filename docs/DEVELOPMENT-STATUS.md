@@ -35,6 +35,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P1.1 home audit | Complete; implementation pending P0 | Offline renderer exists, but search entry, shortcut management, theme adaptation, privacy-aware empty states, and distinct new-tab/home/startup behavior are missing. |
 | P1.2 error audit | Complete; implementation pending P0 | Confirmed raw HTML injection, scheme-only lock, swallowed live-navigation failures, false cancellation timeouts, stale static HTML, missing structured categories/actions, and unredacted URL logs. |
 | P1.4 tabs audit | Complete; implementation pending P0 | Current tabs are single-hot-Page metadata plus three snapshots; switching always reloads. Stable IDs, transition cleanup, stale-event guards, close/reopen/cap, and regular-tab persistence are safe first stages. No-reload sessions and private isolation remain architectural work. |
+| P1.4 tab persistence | Implemented on stacked branch | `fix/p1-tab-persistence` adds schema-versioned, bounded, atomically replaced `tabs.json` metadata restore/save for ordinary tabs; version `0.9.0.7`. Non-active tabs remain queued and no forms/JS heaps/passwords/snapshots are persisted. |
 
 ## Existing release/version inventory
 

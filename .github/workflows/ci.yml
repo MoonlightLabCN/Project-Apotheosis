@@ -179,6 +179,14 @@ jobs:
       - name: Check centralized tab transition cleanup
         run: python3 tests/ui/check_tab_transition.py
 
+  tab-persistence:
+    name: 标签持久化 / Tab persistence
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check bounded atomic tab persistence
+        run: python3 tests/ui/check_tab_persistence.py
+
   url-log:
     name: 安全回归 / Security regressions
     runs-on: ubuntu-latest
