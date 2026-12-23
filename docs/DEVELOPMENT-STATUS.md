@@ -36,7 +36,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P1.4 tabs audit | Complete; implementation pending P0 | Current tabs are single-hot-Page metadata plus three snapshots; switching always reloads. Stable IDs, transition cleanup, stale-event guards, close/reopen/cap, and regular-tab persistence are safe first stages. No-reload sessions and private isolation remain architectural work. |
 | Isolated PR #9 | Ready for later integration | `fix/p2-network-security` (`66dae15`) blocks cross-origin redirect credential reuse and redacts URL logs; CI run 51398326801 passed. |
 | Isolated PR #10 | Stacked on PR #9 | `fix/p1-error-page-safety` (`23a778c`) hardens trusted error HTML with escaping, bounds, CSP, viewport, and themes; CI run 51398678314 passed. |
-| Isolated PR #11 | Ready for later integration | `test/p2-ime-fixture` (`96ee54c`) adds the offline privacy-safe IME fixture and CI constraint check; CI run 51399103247 passed. |
+| Isolated PR #11 | Merged into dev branch | `test/p2-ime-fixture` (`96ee54c`) added the offline privacy-safe IME fixture and CI constraint check; CI run 51399103247 passed and the branch fast-forwarded dev to `575e606`. |
 
 ## Existing release/version inventory
 
