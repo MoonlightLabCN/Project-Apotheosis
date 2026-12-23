@@ -192,7 +192,8 @@ $vclibs = $packed.SelectSingleNode("//*[local-name()='PackageDependency' and @Na
 if (-not $vclibs -or $vclibs.Publisher -ne 'CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US') {
     throw 'The required ARM VCLibs dependency is missing or changed.'
 }
-foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt', 'WebCoreDriver-gpu.dll') {
+# WebCoreDriver is statically linked into Harness.exe; the GPU DLL is intentionally not packaged.
+foreach ($asset in 'cacert.pem', 'public_suffix_list.dat', 'MPL-2.0-PublicSuffixList.txt') {
     if (-not (Test-Path "$unpacked\$asset" -PathType Leaf)) {
         throw "Missing packaged asset $asset"
     }

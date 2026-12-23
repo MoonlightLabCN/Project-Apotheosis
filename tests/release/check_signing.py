@@ -17,5 +17,9 @@ if "Remove-Item -LiteralPath $pfxFile" not in script:
     raise SystemExit("temporary PFX is not removed")
 if "certutil.exe -f -addstore Root $cerFile" not in script:
     raise SystemExit("public certificate trust step is missing")
+if "'WebCoreDriver-gpu.dll'" in script:
+    raise SystemExit("statically linked WebCoreDriver must not be required as a packaged DLL")
+if 'Get-Item "$unpacked\\Harness.exe"' not in script:
+    raise SystemExit("full static browser host size check is missing")
 
 print("signing path checks passed")
