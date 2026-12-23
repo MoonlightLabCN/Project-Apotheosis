@@ -45,3 +45,7 @@ Scope: static source audit; no build or device test.
 - Rotation after Stop/watchdog.
 - Airplane-mode rendering.
 - Light/dark themes and narrow/landscape layouts.
+
+## Isolated hardening branch
+
+`fix/p1-error-page-safety` implements the immediate trusted-page hardening: dynamic URL/error text is escaped and length-bounded, the page has a restrictive CSP and viewport/theme metadata, and no remote resources are referenced. Structured error categories, native actions, security-state UI, and stale-static generation handling remain follow-up work.

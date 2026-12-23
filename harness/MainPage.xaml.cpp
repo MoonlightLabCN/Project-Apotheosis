@@ -527,15 +527,28 @@ static const char* U8(const char* zh, const char* en) {
     return g_lang == L"en" ? en : zh;
 }
 
+static std::string HtmlEscape(const std::string& s);
+
 static std::string MakeErrorHtml(const std::string& url, const char* err)
 {
-    std::string e = err ? err : "";
-    return "<html><head><meta charset='utf-8'></head>"
-        "<body style='margin:0;background:#fff;font-family:sans-serif'>"
-        "<div style='background:#d93025;color:#fff;padding:32px 24px'><h1 style='margin:0;font-size:38px'>"
-        + std::string(U8("无法访问此页面", "Can&rsquo;t reach this page")) + "</h1></div>"
-        "<div style='padding:24px;color:#333;font-size:24px'><p style='word-break:break-all;color:#1a73e8'>" + url + "</p>"
-        "<p style='color:#d93025;font-size:22px;word-break:break-all'>" + e + "</p></div></body></html>";
+    const std::string safeUrl = HtmlEscape(url.substr(0, 2048));
+    const std::string safeError = HtmlEscape(err ? std::string(err).substr(0, 1024) : std::string());
+    return "<html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+        "<meta name='color-scheme' content='light dark'>"
+        "<style>"
+        "*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#202124;font-family:Segoe UI,sans-serif}"
+        "main{max-width:720px;margin:0 auto;padding:32px 24px 48px}"
+        "h1{margin:0 0 18px;font-size:32px;line-height:1.2}.label{margin:24px 0 6px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#5f6368}"
+        "p{margin:0;font-size:18px;line-height:1.45;word-break:break-word}.error{color:#b3261e}"
+        "@media(prefers-color-scheme:dark){body{background:#080d11;color:#f4f7f8}.label{color:#91a2ad}.error{color:#ff8a80}}"
+        "</style></head><body><main><h1>"
+        + std::string(U8("无法访问此页面", "Can't reach this page")) + "</h1>"
+        "<div class='label'>" + std::string(U8("地址", "Address")) + "</div><p>" + safeUrl + "</p>"
+        "<div class='label'>" + std::string(U8("原因", "Reason")) + "</div><p class='error'>"
+        + (safeError.empty() ? std::string(U8("未知错误", "Unknown error")) : safeError)
+        + "</p></main></body></html>";
 }
 
 // 设置:搜索引擎前缀 + 主页(默认值;LoadSettings 从 settings.ini 覆盖)。free 函数 NormalizeUrl/构造用,故放全局。
