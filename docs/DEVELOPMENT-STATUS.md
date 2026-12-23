@@ -89,5 +89,7 @@ After the exact P0 baseline succeeds and its `0.9.0.1` preview is verified, inte
 5. PR #14 — IME selection/range ABI (`0.9.0.4`).
 6. PR #15 — stable tab identities (`0.9.0.5`).
 7. PR #16 — centralized tab transition cleanup (`0.9.0.6`).
+8. PR #18 — bounded regular-tab metadata persistence (`0.9.0.7`).
+9. PR #19 — home search entry and dark theme (`0.9.0.8`).
 
 PRs #12 and #13 may swap. PRs #9 → #10 → #14 → #15 → #16 are a hard ancestry chain. A disposable-clone simulation of the full sequence passed all host/structural checks and preserved byte-identical ABI headers. Known textual conflicts are limited to `.github/workflows/ci.yml`, `docs/DEVELOPMENT-STATUS.md`, and `docs/P2-NETWORK-AUDIT.md`; preserve the current dev ledger/jobs and union the network audit sections.
