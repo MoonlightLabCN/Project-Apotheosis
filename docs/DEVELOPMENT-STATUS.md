@@ -66,6 +66,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - These checks do not replace the Windows ARM32 build or Lumia runtime tests.
 - Lightweight CI passed for P0 commit `6f65284769e26669c8697e1dc362caeb2b137398`: [run 51395509613](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509613).
 - Full ARM32 CI is running for the same commit: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563).
+- Downloaded previews can be independently checked with [`tools/verify-preview.py`](../tools/verify-preview.py); see [`PREVIEW-VERIFICATION.md`](PREVIEW-VERIFICATION.md).
 - P0 progress: dependency provisioning/cache save and pinned WebKit source fetch/patch completed; the run is now in the clean WebKit configure/compile stage.
 - Follow-up lightweight CI hardening: probe workflow now ignores documentation-only pushes, and AppX version checks require a strictly increasing four-part numeric version. Comparison cases were tested locally.
 
