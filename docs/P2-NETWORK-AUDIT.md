@@ -52,3 +52,7 @@ Scope: static audit of the current `dev/apotheosis-mobilecore-preview` branch. N
 - Host tests cover URL redaction cases and structurally verify the redirect credential guard.
 
 ARM32 build/sign/preview and device redirect tests remain pending until this branch is integrated after the P0 baseline.
+
+## Runtime provenance branch
+
+`fix/p2-network-provenance` records the source AppX hash, every restored network DLL hash, PE machine type, import list, and explicit `nghttp2` presence in `network-runtime-provenance.json`. The file is packaged with the preview and covered by `SHA256SUMS.txt`. This makes the actual ARM bytes auditable without claiming unverified curl features.
