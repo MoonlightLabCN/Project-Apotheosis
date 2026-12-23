@@ -1879,18 +1879,39 @@ struct PerfPhase {
     }
 };
 
+// Apotheosis: logs must never retain userinfo, query strings, or fragments.
+// Keep only the host (and optional port) so diagnostics remain useful without
+// leaking credentials or tokens from the requested URL.
+static void copyUrlHost(char* out, size_t outLen, const char* url)
+{
+    if (!out || !outLen)
+        return;
+    out[0] = '\0';
+    if (!url || !*url)
+        return;
+    const char* p = std::strstr(url, "://");
+    p = p ? p + 3 : url;
+    const char* at = nullptr;
+    size_t n = 0;
+    for (const char* q = p; *q && *q != '/' && *q != '?' && *q != '#'; ++q) {
+        if (*q == '@')
+            at = q + 1;         // strip any userinfo
+        ++n;
+    }
+    if (at) {
+        n -= static_cast<size_t>(at - p);
+        p = at;
+    }
+    if (n > outLen - 1)
+        n = outLen - 1;
+    std::memcpy(out, p, n);
+    out[n] = '\0';
+}
+
 // CSV-safe copy: URLs carry commas/quotes and a row must stay one physical line.
 static void perfSetUrl(const char* url)
 {
-    g_perfCur.url[0] = '\0';
-    if (!url)
-        return;
-    size_t n = 0;
-    for (; url[n] && n + 1 < sizeof g_perfCur.url; ++n) {
-        const char c = url[n];
-        g_perfCur.url[n] = (c == ',' || c == '"' || c == '\r' || c == '\n') ? '_' : c;
-    }
-    g_perfCur.url[n] = '\0';
+    copyUrlHost(g_perfCur.url, sizeof g_perfCur.url, url);
 }
 
 static void perfFmtD(char* buf, size_t cap, double v)
@@ -4229,38 +4250,11 @@ static int finishInteractionPaint(uint8_t* outRGBA)
 // at a specific WebCore-side redirect check instead.
 extern "C" void WebCorePortRecordNetError(int code, int type, const char* domain, const char* desc, const char* url)
 {
+    char host[256] = "";
+    copyUrlHost(host, sizeof host, url);
     std::snprintf(g_lastNetError, sizeof g_lastNetError,
-        "curlcode=%d type=%d domain=%s desc=%s url=%s",
-        code, type, domain ? domain : "", desc ? desc : "", url ? url : "");
-}
-
-// Apotheosis (2026-09-11): copy the host out of an absolute URL - "https://example.com/a?b" ->
-// "example.com". Deliberately string-level and not URL{}: this runs on a failure path where the
-// only thing wanted is a label for a log line, and the label must never be able to carry a query.
-static void copyUrlHost(char* out, size_t outLen, const char* url)
-{
-    if (!out || !outLen)
-        return;
-    out[0] = '\0';
-    if (!url || !*url)
-        return;
-    const char* p = std::strstr(url, "://");
-    p = p ? p + 3 : url;
-    const char* at = nullptr;
-    size_t n = 0;
-    for (const char* q = p; *q && *q != '/' && *q != '?' && *q != '#'; ++q) {
-        if (*q == '@')
-            at = q + 1;         // strip any userinfo
-        ++n;
-    }
-    if (at) {
-        n -= static_cast<size_t>(at - p);
-        p = at;
-    }
-    if (n > outLen - 1)
-        n = outLen - 1;
-    std::memcpy(out, p, n);
-    out[n] = '\0';
+        "curlcode=%d type=%d domain=%s desc=%s urlhost=%s",
+        code, type, domain ? domain : "", desc ? desc : "", host);
 }
 
 // Apotheosis (2026-09-11): the main frame's provisional load failed for good - no document byte
