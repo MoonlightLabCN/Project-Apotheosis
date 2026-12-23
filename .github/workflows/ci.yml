@@ -171,6 +171,22 @@ jobs:
       - name: Check provenance generation and packaging
         run: python3 tests/network/check_runtime_provenance.py
 
+  preview-verifier:
+    name: Preview 独立校验 / Preview verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run preview verifier unit tests
+        run: python3 -m unittest discover -s tests/release -p 'test_*.py'
+
+  signing-path:
+    name: 签名路径 / Signing path
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check persistent and test signing paths
+        run: python3 tests/release/check_signing.py
+
   docs:
     name: 文档与模板 / Docs & templates
     runs-on: ubuntu-latest

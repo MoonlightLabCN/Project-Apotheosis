@@ -26,6 +26,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | P0 audit | In progress | Auth, branches, history, PRs, issues, releases, docs, and successful run inspected. CI hardening audit in progress. |
 | P0 branch | Implemented | `dev/apotheosis-mobilecore-preview` exists and tracks the same-named remote branch. |
 | P0 CI/CD | Implemented, pending CI | Full workflow now targets the dev branch, supports dispatch, uses content-addressed complete caches, verifies patched sources, supports persistent/test signing, deepens package checks, and publishes immutable prereleases. |
+| P0 preview verifier | Implemented on isolated branch | `tools/verify-preview` independently checks downloaded preview checksums, ARM AppX identity/version/publisher, certificate hash, build metadata, signing type, and absence of private signing files. Unit tests cover valid, tampered, wrong-architecture, and PFX cases. |
 | P0 docs | In progress | SPEC copied; this status file added. |
 | P0 baseline preview | Pending | Must build the exact hardened development SHA, verify signature/package/assets, and publish a prerelease. |
 | P1-P6 | Pending | Execute incrementally after P0 baseline delivery. |
@@ -39,6 +40,14 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | Isolated PR #10 | Stacked on PR #9 | `fix/p1-error-page-safety` (`23a778c`) hardens trusted error HTML with escaping, bounds, CSP, viewport, and themes; CI run 51398678314 passed. |
 | Isolated PR #11 | Merged into dev branch | `test/p2-ime-fixture` (`96ee54c`) added the offline privacy-safe IME fixture and CI constraint check; CI run 51399103247 passed and the branch fast-forwarded dev to `575e606`. |
 | P2.0 runtime provenance | Implemented on isolated branch | `fix/p2-network-provenance` records source AppX and network DLL hashes/imports/`nghttp2` presence, packages the JSON, and adds a CI constraint check. |
+| P2.4 range ABI | Implemented on stacked branch | `fix/p2-ime-range-editing` (`3310090`, PR #14) adds synchronized selection/range editing APIs for input/textarea and passed CI run 51403565564. Harness routing, contenteditable mapping, and build/device validation remain. |
+| P1.4 stable tab IDs | Implemented on stacked branch | `fix/p1-tab-stable-ids` (`16cdb43`, PR #15) keys async snapshots and switcher callbacks by immutable tab id; version `0.9.0.5`. Transition cleanup, persistence/caps, and no-reload sessions remain. |
+| P1.4 transition cleanup | Implemented on stacked branch | `fix/p1-tab-transition-cleanup` (`427c36c`, PR #16) centralizes gesture/overlay/keyboard cleanup, snapshot capture, operation invalidation, watchdog/loading reset, and pending-navigation cancellation; CI run 51405017070 passed, version `0.9.0.6`. |
+| P1.4 tab persistence | Implemented on stacked branch | `fix/p1-tab-persistence` (`d34543d`, PR #18) adds schema-versioned, bounded, atomically replaced `tabs.json` metadata persistence; CI run 51408039717 passed, version `0.9.0.7`. Device suspend/relaunch and corrupt-file tests remain. |
+| P1.1 home search entry | Implemented on stacked branch | `fix/p1-home-search-entry` (`77571fe`, PR #19) adds an offline `about:search` action focusing the native address bar and dark color-scheme CSS; CI run 51408618218 passed, version `0.9.0.8`. |
+| P0 release retry hardening | Implemented on isolated branch | `ci/p0-release-retry` verifies artifact checksums before publish, rejects private signing files, recovers an existing tag with a missing release, rechecks tag SHA, and verifies required release assets. |
+| P0 persistent signing fix | Implemented on release retry branch | Persistent PFX loading now requires a private key and exports the public CER before trust/verification; the ephemeral certificate path also uses the correct `X509Certificates.X509KeyUsageFlags` type observed failing in run 51395509563. |
+| P0 package asset fix | Implemented on release retry branch | Removed the incorrect requirement to package `WebCoreDriver-gpu.dll`; the driver is statically linked into `Harness.exe`, and the full-host size/ARM PE checks remain. Signing/package verification lives in `apotheosis-sign-package.ps1` so the cache-keyed `apotheosis-build.ps1` stays byte-identical and the completed WebKit cache can be reused. |
 
 ## Existing release/version inventory
 
@@ -61,7 +70,10 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 - `git diff --check` passed.
 - These checks do not replace the Windows ARM32 build or Lumia runtime tests.
 - Lightweight CI passed for P0 commit `6f65284769e26669c8697e1dc362caeb2b137398`: [run 51395509613](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509613).
-- Full ARM32 CI is running for the same commit: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563).
+- Lightweight CI passed after merging PR #12: [run 51411865416](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51411865416).
+- Full ARM32 CI completed WebKit/cache, driver, and AppX stages but failed in Sign for commit `6f652847`: [run 51395509563](https://github.com/MoonlightLabCN/Project-Apotheosis/actions/runs/51395509563). The failure was the wrong `X509KeyUsageFlags` namespace; PR #12 fixes it in the cache-preserving signing script.
+- Downloaded previews can be independently checked with [`tools/verify-preview.py`](../tools/verify-preview.py); see [`PREVIEW-VERIFICATION.md`](PREVIEW-VERIFICATION.md).
+- P0 progress: dependency provisioning/cache save, pinned WebKit source fetch/patch, clean WebKit compile/cache save, ARM32 driver compile, and AppX creation completed. Run `51411865464` restored the saved cache but its readiness check did not emit `ready=true`, so WebKit is compiling again before the fixed signing/package path.
 - Follow-up lightweight CI hardening: probe workflow now ignores documentation-only pushes, and AppX version checks require a strictly increasing four-part numeric version. Comparison cases were tested locally.
 
 ## Delivery log
@@ -69,3 +81,21 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 | Node | Commit | Actions run | Preview | AppX version / signing | Automated checks | Device tests / blockers |
 |---|---|---|---|---|---|---|
 | P0 baseline | Pending | Pending | Pending | Pending | Pending | Device install and runtime pending |
+
+## Post-baseline integration order
+
+After the exact P0 baseline succeeds and its `0.9.0.1` preview is verified, integrate in this order:
+
+1. PR #12 — release retry/asset hardening (`0.9.0.1`, no bump).
+2. PR #13 — ARM network runtime provenance (`0.9.0.1`, no bump).
+3. PR #9 — network credential/log hardening (`0.9.0.2`).
+4. PR #10 — trusted error-page hardening (`0.9.0.3`).
+5. PR #14 — IME selection/range ABI (`0.9.0.4`).
+6. PR #15 — stable tab identities (`0.9.0.5`).
+7. PR #16 — centralized tab transition cleanup (`0.9.0.6`).
+8. PR #18 — bounded regular-tab metadata persistence (`0.9.0.7`).
+9. PR #19 — home search entry and dark theme (`0.9.0.8`).
+
+PRs #12 and #13 may swap. PRs #9 → #10 → #14 → #15 → #16 are a hard ancestry chain. A disposable-clone simulation of the full sequence passed all host/structural checks and preserved byte-identical ABI headers. Known textual conflicts are limited to `.github/workflows/ci.yml`, `docs/DEVELOPMENT-STATUS.md`, and `docs/P2-NETWORK-AUDIT.md`; preserve the current dev ledger/jobs and union the network audit sections.
+
+Do not change the full-workflow cache-key expressions before the cache-backed P0 rerun. The current baseline run will save its completed WebKit cache under the existing key; changing the expression first would force another clean compile.
