@@ -8719,7 +8719,7 @@ void MainPage::SweepUploadStagingFolder()
                     if (cutoff == 0 || modified.QuadPart >= cutoffFileTime) continue;
                     candidates.push_back(std::wstring(data.cFileName));
                 } while (FindNextFileW(search, &data));
-                FindClose(search);
+                ::FindClose(search);
             }
             try {
                 dispatcher->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler(
@@ -8727,7 +8727,7 @@ void MainPage::SweepUploadStagingFolder()
                         MainPage^ page = self.Get();
                         if (!page || cutoff == 0) return;
                         for (const auto& name : candidates) {
-                            const std::string path = WideToUtf8(page->LocalStateDir() + L"\\uploads\\" + name);
+                            const std::string path = WideToUtf8(LocalStateDir() + L"\\uploads\\" + name);
                             if (!page->m_uploadStaging.Contains(path))
                                 DeleteFileW(Utf8ToWide(path).c_str());
                         }
@@ -8802,7 +8802,7 @@ void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload
         if (finished->exchange(true)) return;
         try {
             dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
-                [self, id, generation, snapshot, postAnswer]() {
+                [self, id, generation, snapshot, postAnswer, dispatcher]() {
                     MainPage^ page = self.Get();
                     if (!page) { DeleteUploadCopies(snapshot.copies); return; }
                     if (generation != page->m_uploadGeneration) {
@@ -8869,14 +8869,14 @@ void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload
     const auto copyOne = [batch, finish](unsigned index, Windows::Storage::StorageFile^ file,
         Windows::Storage::StorageFolder^ folder) {
         concurrency::create_task([file, folder, batch]() {
-            auto properties = file->GetBasicPropertiesAsync().get();
+            auto properties = concurrency::create_task(file->GetBasicPropertiesAsync()).get();
             UploadStagingPolicy::PreparedCopy result;
             if (!batch->ReserveBytes(properties->Size)) {
                 result.limitExceeded = true;
                 return result;
             }
-            auto copy = file->CopyAsync(folder, file->Name,
-                Windows::Storage::NameCollisionOption::GenerateUniqueName).get();
+            auto copy = concurrency::create_task(file->CopyAsync(folder, file->Name,
+                Windows::Storage::NameCollisionOption::GenerateUniqueName)).get();
             result.copy.path = WideToUtf8(std::wstring(copy->Path->Data()));
             result.copy.bytes = properties->Size;
             return result;
