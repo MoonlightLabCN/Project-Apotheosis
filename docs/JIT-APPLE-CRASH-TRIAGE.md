@@ -17,6 +17,10 @@ Status: awaiting device evidence for the new report. No root cause is claimed.
 - The pinned WebKit 2.54 source defaults `forceICFailure` to true on 32-bit
   after upstream disabled ARMv7 inline caching in WebKit bug 309496. The crash
   log now records the effective value so a device report can confirm it.
+- Upstream WebKit bug 309496 / PR #60197 disabled ARMv7 JIT entirely after
+  reporting breakage in polymorphic call linking and property inline caches.
+  Apotheosis intentionally re-enables the 2.54 ARMv7 backend, so upstream no
+  longer provides a supported regression baseline for this configuration.
 
 ## Evidence to collect
 
