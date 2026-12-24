@@ -1,5 +1,6 @@
 #pragma once
 #include "MainPage.g.h"
+#include "BookmarkStore.h"
 #include <vector>
 #include <string>
 #include <memory>
@@ -580,6 +581,7 @@ namespace Harness {
         // ---- 数据 + 持久化 ----
         void LoadData();
         void SaveBookmarks();
+        void RefreshBookmarkProjection();
         void SaveHistory();
         void SaveDownloads();
         void AddHistory(const std::wstring& url, const std::wstring& title);
@@ -593,6 +595,7 @@ namespace Harness {
         std::shared_ptr<std::atomic<bool>> m_navigationCancelled;
 
         std::vector<Entry> m_bookmarks;   // 收藏
+        BookmarkStore m_bookmarkStore;   // stable IDs/revisions/tombstones; local-only v2
         std::vector<Entry> m_historyList; // 历史记录(最新在前)
         std::vector<Entry> m_downloads;   // 下载
         DrawerTab m_tab { DrawerTab::Favorites };

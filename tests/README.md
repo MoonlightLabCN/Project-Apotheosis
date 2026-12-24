@@ -39,6 +39,21 @@ graph-creation, and output-node-creation stages, plus format changes at each sta
 late graphs are disposed, stale work never starts, and the replacement generation
 can still start normally.
 
+## `shell/test_bookmark_store.cpp` — host local bookmark tests (x64, seconds)
+
+```bash
+g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_bookmark_store.cpp harness/BookmarkStore.cpp -o /tmp/test-bookmark-store
+/tmp/test-bookmark-store
+python3 tests/shell/check_bookmark_wiring.py
+```
+
+Exercises one-time legacy TSV import, stable IDs/revisions/tombstones, URL
+duplicates, Unicode/control-character round trips, file/field bounds, corrupt
+documents, account namespaces, and injected write/rename failures that must
+preserve the previous document. The wiring check covers the WinRT integration
+and confirms no production bookmark write still targets the legacy TSV. These
+are local persistence tests only: they make no cloud-sync or device claims.
+
 ## `uibridge/` — host callback re-entry tests (x64, seconds)
 
 ```bash
