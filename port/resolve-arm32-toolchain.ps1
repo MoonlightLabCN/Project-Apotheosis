@@ -29,6 +29,8 @@ param(
     [string]$Preferred = '14.44.35207',
     # ARM32 UWP 需要的 SDK。26100 已删除 arm32 库;22621 是最后一个带 Lib\...\um\arm 的。
     [string]$SdkVersion = '10.0.22621.0',
+    # CI/release builds must fail closed instead of silently changing ABI.
+    [switch]$Strict,
     [switch]$Quiet
 )
 
@@ -98,6 +100,9 @@ $pinnedMissing = $false
 if (-not $chosen) {
     $pinnedMissing = $true
     $chosen = $capable[0]
+    if ($Strict) {
+        throw "Pinned ARM32 MSVC toolset $Preferred is required for reproducible builds; found $($capable.Version -join ', ')."
+    }
 }
 
 # --- SDK -------------------------------------------------------------------

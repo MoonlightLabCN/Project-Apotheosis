@@ -94,11 +94,19 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="App.xaml.h" />
     <ClInclude Include="MainPage.xaml.h" />
+    <ClInclude Include="UpdatePolicy.h" />
+    <ClInclude Include="UploadStagingPolicy.h" />
+    <ClInclude Include="..\port\UserAgentPolicy.h" />
+    <ClInclude Include="BookmarkStore.h" />
+    <ClInclude Include="HistoryStore.h" />
+    <ClInclude Include="DownloadState.h" />
     <ClInclude Include="WebCoreDriver.h" />
     <ClInclude Include="JitProbe.h" />
     <ClInclude Include="GpuInitGuard.h" />
     <ClInclude Include="GpuProbe.h" />
     <ClInclude Include="MediaAudio.h" />
+    <ClInclude Include="MediaAudioGeneration.h" />
+    <ClInclude Include="MediaAudioStartupState.h" />
   </ItemGroup>
 
   <ItemGroup>
@@ -106,6 +114,15 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="App.xaml.cpp" />
+    <ClCompile Include="BookmarkStore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="HistoryStore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="DownloadState.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="MainPage.xaml.cpp" />
     <!-- Apotheosis: official XAML codegen is produced by VS2017 and consumed by the v143 final build.
          xamlgen remains available only for the explicit fallback mode. -->

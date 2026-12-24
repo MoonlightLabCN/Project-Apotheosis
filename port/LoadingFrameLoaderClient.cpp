@@ -34,6 +34,7 @@
 #include <WebCore/NetworkStorageSession.h>
 #include "PortNetworkStorageSession.h"   // cookie 持久化:真 storageSession
 #include "PortUIBridge.h"                // 0.2.0 target=_blank -> 壳开新标签
+#include "UserAgentPolicy.h"
 #include <WebCore/NavigationAction.h>
 #include <string>
 #include "PortPerf.h"                    // Apotheosis: M4 per-phase timing (navigation marks)
@@ -112,16 +113,37 @@ private:
 // BEHAVIORAL CHANGES (vs EmptyFrameLoaderClient)
 // ---------------------------------------------------------------------------
 
-// Approve the navigation so the provisional load actually starts.
-void LoadingFrameLoaderClient::dispatchDecidePolicyForNavigationAction(const NavigationAction&, const ResourceRequest&, const ResourceResponse&, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&& policyFunction)
+static bool canTransferResource(const ResourceRequest& request)
 {
+    return request.url().protocolIsInHTTPFamily() && request.httpMethod() == "GET"_s;
+}
+
+static bool isPdfResponse(const ResourceResponse& response)
+{
+    return equalLettersIgnoringASCIICase(response.mimeType(), "application/pdf"_s);
+}
+
+void LoadingFrameLoaderClient::dispatchDecidePolicyForNavigationAction(const NavigationAction& action, const ResourceRequest& request, const ResourceResponse&, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&& policyFunction)
+{
+    if (!action.downloadAttribute().isNull() && canTransferResource(request)) {
+        policyFunction(PolicyAction::Download);
+        return;
+    }
     policyFunction(PolicyAction::Use);
 }
 
-// Approve the response so the body is committed to the DocumentLoader.
-void LoadingFrameLoaderClient::dispatchDecidePolicyForResponse(const ResourceResponse&, const ResourceRequest&, const String&, FramePolicyFunction&& policyFunction)
+void LoadingFrameLoaderClient::dispatchDecidePolicyForResponse(const ResourceResponse& response, const ResourceRequest& request, const String&, FramePolicyFunction&& policyFunction)
 {
-    policyFunction(PolicyAction::Use);
+    const bool isPdf = isPdfResponse(response);
+    const bool topLevel = m_frameLoader && m_frameLoader->frame().isMainFrame();
+    const int status = response.httpStatusCode();
+    if (status >= 200 && status < 300 && canTransferResource(request)
+        && (response.isAttachment() || (isPdf && topLevel))) {
+        // DocumentLoader checks the frame's sandbox before calling the download hook.
+        policyFunction(PolicyAction::Download);
+        return;
+    }
+    policyFunction(isPdf ? PolicyAction::Ignore : PolicyAction::Use);
 }
 
 // <a target="_blank">、<form target="...">,以及任何指向具名新窗口的导航。
@@ -335,8 +357,19 @@ void LoadingFrameLoaderClient::detachedFromParent3()
 {
 }
 
-void LoadingFrameLoaderClient::convertMainResourceLoadToDownload(DocumentLoader*, const ResourceRequest&, const ResourceResponse&)
+void LoadingFrameLoaderClient::convertMainResourceLoadToDownload(DocumentLoader*, const ResourceRequest& request, const ResourceResponse& response)
 {
+    if (!canTransferResource(request))
+        return;
+    const bool topLevel = m_frameLoader && m_frameLoader->frame().isMainFrame();
+    const auto url = request.url().string().utf8();
+    const auto filename = response.suggestedFilename().utf8();
+    WebCorePort::enqueueResourceTransfer(url.data(), filename.data() ? filename.data() : "",
+        topLevel && isPdfResponse(response) && !response.isAttachment());
+    if (topLevel) {
+        m_responseHandedOff = true;
+        signalLoadComplete(false);
+    }
 }
 
 void LoadingFrameLoaderClient::assignIdentifierToInitialRequest(ResourceLoaderIdentifier, DocumentLoader*, const ResourceRequest&)
@@ -528,8 +561,17 @@ void LoadingFrameLoaderClient::setMainFrameDocumentReady(bool)
 {
 }
 
-void LoadingFrameLoaderClient::startDownload(const ResourceRequest&, const String&, FromDownloadAttribute)
+void LoadingFrameLoaderClient::startDownload(const ResourceRequest& request, const String& suggestedName, FromDownloadAttribute)
 {
+    if (!canTransferResource(request))
+        return;
+    const auto url = request.url().string().utf8();
+    const auto filename = suggestedName.utf8();
+    WebCorePort::enqueueResourceTransfer(url.data(), filename.data() ? filename.data() : "", false);
+    if (m_frameLoader && m_frameLoader->frame().isMainFrame()) {
+        m_responseHandedOff = true;
+        signalLoadComplete(false);
+    }
 }
 
 void LoadingFrameLoaderClient::willChangeTitle(DocumentLoader*)
@@ -612,14 +654,7 @@ extern "C" char g_apoCustomUA[2048];  // WebCoreDriver.cpp 定义;非空则覆�
 
 String LoadingFrameLoaderClient::userAgent(const URL&) const
 {
-    // Apotheosis: 自定义 UA 优先(用户在设置里填,绕开按 UA 拦截的站点,如 microsoft)。
-    if (g_apoCustomUA[0])
-        return String::fromUTF8(g_apoCustomUA);
-    // 默认移动版 iPhone Safari UA——站点发移动布局(更窄更轻,适配 ~390px 视口)。
-    if (g_apoUaMobile)
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1"_s;
-    // 桌面版:用当代 Edge/Chromium UA(旧 Safari-on-Windows 串会被 microsoft 等站点拦)。
-    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"_s;
+    return String::fromUTF8(UserAgentPolicy::Resolve(g_apoCustomUA, g_apoUaMobile));
 }
 
 void LoadingFrameLoaderClient::savePlatformDataToCachedFrame(CachedFrame*)

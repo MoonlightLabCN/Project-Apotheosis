@@ -8,6 +8,12 @@
 #include "GpuInitGuard.h"   // Apotheosis: SEH 壳包 WebCoreGpuInit(老驱动初始化崩溃 → 错误码)
 #include "GpuProbe.h"
 #include "MediaAudio.h"     // Apotheosis (media-mf): 媒体音频设备(AudioGraph,UI 线程)
+#include "UrlLog.h"
+#include "AddressBarModel.h"
+#include "NavigationSecurity.h"
+#include "AddressContextActions.h"
+#include "UpdatePolicy.h"
+#include "../port/UserAgentPolicy.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -24,12 +30,16 @@
 #include <deque>
 #include <functional>
 #include <algorithm>
+#include <chrono>
+#include <ctime>
+#include <cwchar>
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
 #include <cstdlib>
 #include <ppltasks.h>
 #include <collection.h>
+#include <windows.data.json.h>
 
 using namespace Harness;
 using namespace Platform;
@@ -526,15 +536,28 @@ static const char* U8(const char* zh, const char* en) {
     return g_lang == L"en" ? en : zh;
 }
 
+static std::string HtmlEscape(const std::string& s);
+
 static std::string MakeErrorHtml(const std::string& url, const char* err)
 {
-    std::string e = err ? err : "";
-    return "<html><head><meta charset='utf-8'></head>"
-        "<body style='margin:0;background:#fff;font-family:sans-serif'>"
-        "<div style='background:#d93025;color:#fff;padding:32px 24px'><h1 style='margin:0;font-size:38px'>"
-        + std::string(U8("无法访问此页面", "Can&rsquo;t reach this page")) + "</h1></div>"
-        "<div style='padding:24px;color:#333;font-size:24px'><p style='word-break:break-all;color:#1a73e8'>" + url + "</p>"
-        "<p style='color:#d93025;font-size:22px;word-break:break-all'>" + e + "</p></div></body></html>";
+    const std::string safeUrl = HtmlEscape(url.substr(0, 2048));
+    const std::string safeError = HtmlEscape(err ? std::string(err).substr(0, 1024) : std::string());
+    return "<html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">"
+        "<meta name='color-scheme' content='light dark'>"
+        "<style>"
+        "*{box-sizing:border-box}body{margin:0;background:#f5f6f8;color:#202124;font-family:Segoe UI,sans-serif}"
+        "main{max-width:720px;margin:0 auto;padding:32px 24px 48px}"
+        "h1{margin:0 0 18px;font-size:32px;line-height:1.2}.label{margin:24px 0 6px;font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:#5f6368}"
+        "p{margin:0;font-size:18px;line-height:1.45;word-break:break-word}.error{color:#b3261e}"
+        "@media(prefers-color-scheme:dark){body{background:#080d11;color:#f4f7f8}.label{color:#91a2ad}.error{color:#ff8a80}}"
+        "</style></head><body><main><h1>"
+        + std::string(U8("无法访问此页面", "Can't reach this page")) + "</h1>"
+        "<div class='label'>" + std::string(U8("地址", "Address")) + "</div><p>" + safeUrl + "</p>"
+        "<div class='label'>" + std::string(U8("原因", "Reason")) + "</div><p class='error'>"
+        + (safeError.empty() ? std::string(U8("未知错误", "Unknown error")) : safeError)
+        + "</p></main></body></html>";
 }
 
 // 设置:搜索引擎前缀 + 主页(默认值;LoadSettings 从 settings.ini 覆盖)。free 函数 NormalizeUrl/构造用,故放全局。
@@ -575,6 +598,7 @@ static std::string HtmlEscape(const std::string& s)
     }
     return out;
 }
+
 static std::string HostOfU8(const std::string& u)
 {
     size_t p = u.find("://");
@@ -605,7 +629,7 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
     h += "<html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><style>";
     h += "*{box-sizing:border-box}body{margin:0;background:#f5f6f8;font-family:sans-serif;color:#202124}";
     h += ".hero{background:linear-gradient(135deg,#00aa77,#0088cc);color:#fff;padding:46px 26px 38px}";
-    h += ".hero h1{margin:0;font-size:46px;letter-spacing:-1px}.hero p{margin:10px 0 0;font-size:20px;opacity:.92}";
+    h += ".hero h1{margin:0;font-size:46px;letter-spacing:-1px;overflow-wrap:anywhere}.hero p{margin:10px 0 0;font-size:20px;opacity:.92}";
     h += ".wrap{padding:24px}.sec{font-size:17px;color:#5f6368;margin:0 0 14px}";
     // Apotheosis (start page columns, 0.1.9.52): exactly two columns in portrait and four in
     //   landscape. The auto-fill rule this replaces assumed a 360 px CSS viewport; the engine
@@ -616,17 +640,22 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
     //   builder knows from the viewport it is building for - so the grid is right even where the
     //   orientation feature is not evaluated. Tiles stay 1fr wide, i.e. the page still fills the
     //   width at either count.
-    h += ".grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px}";
-    h += ".grid.cols4{grid-template-columns:repeat(4,1fr)}";
-    h += "@media (orientation:landscape){.grid{grid-template-columns:repeat(4,1fr)}}";
-    h += "a.tile{display:block;text-decoration:none;background:#fff;border-radius:16px;padding:18px 18px 20px;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#202124}";
+    h += ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}";
+    h += ".grid.cols4{grid-template-columns:repeat(4,minmax(0,1fr))}";
+    h += "@media (orientation:landscape){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}}";
+    h += "a.tile{display:block;min-width:0;text-decoration:none;background:#fff;border-radius:16px;padding:18px 18px 20px;box-shadow:0 2px 10px rgba(0,0,0,.08);color:#202124}";
     h += ".tile .t{font-size:20px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
     h += ".tile .u{font-size:15px;color:#80868b;margin-top:7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}";
+    h += ".search{display:inline-block;margin-top:22px;padding:12px 22px;border-radius:999px;background:#fff;color:#087f5b;text-decoration:none;font-size:18px;font-weight:600;box-shadow:0 2px 10px rgba(0,0,0,.12)}";
+    h += "@media(prefers-color-scheme:dark){body{background:#101418;color:#f4f7f8}.wrap .sec{color:#b0bcc4}a.tile{background:#1b242b;color:#f4f7f8}.tile .u{color:#9aa8b1}}";
     h += "</style></head><body>";
     const char* gridClass = landscape ? "grid cols4" : "grid";
     h += "<div class='hero'><h1>EdgeHTML Reborn</h1><p>";
     h += U8("\xE7\x8E\xB0\xE4\xBB\xA3\xE6\xB5\x8F\xE8\xA7\x88\xE5\x99\xA8\xE5\xBC\x95\xE6\x93\x8E", "A modern browser engine");
-    h += " &middot; Windows 10 Mobile &middot; ARM32</p></div>";
+    h += " &middot; Windows 10 Mobile &middot; ARM32</p>";
+    h += "<a class='search' href='about:search'>";
+    h += U8("\xE6\x90\x9C\xE7\xB4\xA2\xE7\xBD\x91\xE9\xA1\xB5", "Search the web");
+    h += "</a></div>";
     h += "<div class='wrap'>";
     if (tiles.empty()) {
         h += "<p class='sec'>";
@@ -654,23 +683,9 @@ static std::string BuildHomeHtml(const std::vector<Harness::Entry>& bookmarks, c
 
 static Platform::String^ NormalizeUrl(Platform::String^ raw)
 {
-    std::wstring s = raw ? std::wstring(raw->Data()) : L"";
-    while (!s.empty() && (s.front() == L' ' || s.front() == L'\t')) s.erase(s.begin());
-    while (!s.empty() && (s.back() == L' ' || s.back() == L'\t')) s.pop_back();
-    if (s.empty())
-        return ref new String(L"about:home");
-    // 含空格或没有点且不像域名 → 当作搜索词交给默认搜索引擎(g_searchPrefix，设置里选)。
-    bool looksUrl = (s.find(L"://") != std::wstring::npos) || (s.find(L'.') != std::wstring::npos && s.find(L' ') == std::wstring::npos);
-    if (s.rfind(L"about:", 0) == 0)
-        return ref new String(s.c_str());
-    if (!looksUrl) {
-        std::wstring q;
-        for (wchar_t c : s) { if (c == L' ') q += L"%20"; else q += c; }
-        return ref new String((g_searchPrefix + q).c_str());
-    }
-    if (s.find(L"://") == std::wstring::npos)
-        s = L"https://" + s;
-    return ref new String(s.c_str());
+    const std::wstring normalized = AddressBar::Normalize(
+        raw ? std::wstring(raw->Data()) : std::wstring(), g_searchPrefix);
+    return ref new String(normalized.c_str());
 }
 
 // ===== 单一引擎线程:WebCore/JSC 严格单线程,所有引擎调用串行其上 =====
@@ -721,11 +736,33 @@ private:
 // 用 RunAsync 交给 UI 线程去弹真 picker。答案再经 WebEngine::post 回引擎线程。
 // 全程没有任何 .get()/WaitHandle/忙等。
 // ============================================================================
-void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> self)
+static void DispatchClipboardWrite(CoreDispatcher^ disp)
 {
+    try {
+        const int length = WebCoreTakeClipboardWrite(nullptr, 0);
+        if (length < 0)
+            return;
+        std::vector<char> utf8(static_cast<size_t>(length) + 1);
+        if (WebCoreTakeClipboardWrite(utf8.data(), length + 1) != length)
+            return;
+        std::wstring text = Utf8ToWide(std::string(utf8.data(), static_cast<size_t>(length)));
+        disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([text = std::move(text)]() {
+            try {
+                using namespace Windows::ApplicationModel::DataTransfer;
+                auto data = ref new DataPackage();
+                data->SetText(ref new String(text.c_str(), static_cast<unsigned>(text.size())));
+                Clipboard::SetContent(data);
+            } catch (...) {}
+        }));
+    } catch (...) {}
+}
+
+void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> self, unsigned long long operation)
+{
+    DispatchClipboardWrite(disp);
     for (;;) {
         unsigned long long id = 0;
-        char payload[2048] = "";
+        char payload[8192] = "";
         int kind = 0;
         try { kind = WebCoreTakeUIRequest(&id, payload, sizeof payload); } catch (...) { return; }
         if (kind <= 0)
@@ -733,9 +770,9 @@ void MainPage::DrainUIRequests(CoreDispatcher^ disp, Platform::Agile<MainPage^> 
         auto text = std::make_shared<std::string>(payload);
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, kind, id, text]() {
+                ref new DispatchedHandler([self, kind, id, text, operation]() {
                     MainPage^ s = self.Get();
-                    if (!s) return;
+                    if (!s || ((kind == 9 || kind == 10) && operation && s->m_opSeq != operation)) return;
                     s->OnEngineUIRequest(kind, id, *text);
                 }));
         } catch (...) {
@@ -766,6 +803,8 @@ void MainPage::FlushCookiesForSuspend(Windows::ApplicationModel::SuspendingDefer
     // Apotheosis (review 2026-09-04 item 3): suspend is the last edge that can swallow a
     //   manipulation whole. VisibilityChanged normally fires first, but nothing guarantees it.
     EndGesture(GestureEnd::Suspend);
+    SaveActiveTab();
+    SaveTabs();
     // Apotheosis (review 2026-09-04 item 4): the deferral is completed HERE, on the UI thread,
     //   either when the engine's flush comes back or when a 2 s guard timer fires - whichever is
     //   first. It used to be completed from inside the engine job, so an engine that was mid-load
@@ -1260,6 +1299,16 @@ static std::shared_ptr<std::vector<uint8_t>> AcquireEngineBuffer(bool present)
     return std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
 }
 
+// Once a frame has fallen back, its RGBA is about to be read on the UI thread.
+// Never hand the next queued frame the shared direct-present buffer, even if its
+// caller captured m_gpuPresent=true before the fallback result reached the UI.
+static std::shared_ptr<std::vector<uint8_t>> AcquireEngineBufferForFrame(bool present)
+{
+    if (present && WebCoreGetLastPaintPath() == WEBCORE_PAINT_PATH_SOFTWARE)
+        present = false;
+    return AcquireEngineBuffer(present);
+}
+
 // ============================================================================
 MainPage::MainPage()
 {
@@ -1276,6 +1325,18 @@ MainPage::MainPage()
     // as early as possible, before the first ManipulationDelta of the gesture arrives.
     ContentArea->ManipulationStarted += ref new Windows::UI::Xaml::Input::ManipulationStartedEventHandler(
         this, &MainPage::OnImageManipStarted);
+
+    // Apotheosis (P1.3): TextBox can mark gesture events handled for its native
+    // selection UI. handledEventsToo keeps the browser's address actions reachable
+    // on both the markup codegen and XamlReader fallback paths.
+    try {
+        if (UrlBox) {
+            UrlBox->AddHandler(Windows::UI::Xaml::UIElement::HoldingEvent,
+                ref new Windows::UI::Xaml::Input::HoldingEventHandler(this, &MainPage::OnUrlHolding), true);
+            UrlBox->AddHandler(Windows::UI::Xaml::UIElement::RightTappedEvent,
+                ref new Windows::UI::Xaml::Input::RightTappedEventHandler(this, &MainPage::OnUrlRightTapped), true);
+        }
+    } catch (...) {}
 
     // Apotheosis (landscape/rotation, 0.1.9.41): watch the presenting elements for size changes
     //   from the very first frame, so a rotation re-lays the page out at the new width instead of
@@ -1335,12 +1396,13 @@ MainPage::MainPage()
         }
     } catch (...) {}
     LoadData();
+    CleanupUploadStaging(true);
     LoadSettings();   // 搜索引擎/主页/默认UA/缩放/标签模式(在首次导航前应用)
     // OOBE:从没存过 lang(全新安装)→ 弹首启选语言浮层;否则按已选语言应用(英文则翻译整个界面)。
     if (!m_langSet) { if (OobePanel) OobePanel->Visibility = Windows::UI::Xaml::Visibility::Visible; }
     else { ApplyLanguage(); }
-    // 初始化标签集合:活动标签的实时状态用全局成员表示,此处占位 1 个(首次导航填充其全局状态)。
-    { Tab t0; t0.currentUrl = g_homeUrl; m_tabs.push_back(t0); m_activeTab = 0; }
+    // 普通标签持久化:只恢复元数据,活动页在下面发起一次导航;其余标签保持 queued。
+    LoadTabs();
     UpdateTabCount();
     // GPU 崩溃环路保护:上次自动开 GPU 没干净返回(标记残留)→ 这次别再默认开,并持久化关掉(避免每次启动即崩)。
     {
@@ -1372,7 +1434,7 @@ MainPage::MainPage()
     Window::Current->VisibilityChanged += ref new Windows::UI::Xaml::WindowVisibilityChangedEventHandler(
         [this](Platform::Object^, Windows::UI::Core::VisibilityChangedEventArgs^ e) {
             m_appForeground = e->Visible;
-            if (e->Visible) StartLiveMode();
+            if (e->Visible) { CleanupUploadStaging(true); StartLiveMode(); }
             else {
                 // Apotheosis (review 2026-09-04 item 3): a manipulation cannot survive going to the
                 //   background, and its ManipulationCompleted may never arrive. Before this, the
@@ -1675,7 +1737,18 @@ MainPage::MainPage()
             } catch (...) {}
         });
     } else {
-        std::wstring firstUrl = testUrl.empty() ? g_homeUrl : testUrl;   // 主页(设置可改)/ 测试钩子
+        std::wstring firstUrl = testUrl;
+        bool pushFirstHistory = !testUrl.empty();
+        if (firstUrl.empty() && !m_tabs.empty()) {
+            const Tab& active = m_tabs[m_activeTab];
+            m_navStack = active.navStack;
+            m_navIndex = active.navIndex;
+            m_currentUrl = active.currentUrl;
+            m_currentTitle = active.currentTitle;
+            if (active.viewport.scale > 0.0f) m_pageScale = active.viewport.scale;
+            firstUrl = active.currentUrl;
+        }
+        if (firstUrl.empty()) firstUrl = g_homeUrl;   // 主页(设置可改)/ 测试钩子
         // Apotheosis (M4): 启动只加载一次页面。原流程 = 软件加载首页 → OnNavDone 自动 EnableGpu →
         //   EnableGpu 成功后重载同一页(引擎侧 setAcceleratedCompositingEnabled/setForceCompositingMode
         //   只在 buildSession 里按 g_gpuActive 生效,见 port\WebCoreDriver.cpp:1357-1358,故会话建好后
@@ -1685,7 +1758,7 @@ MainPage::MainPage()
         //   about:home 不走这条:它无会话/无合成,且直呈现下 PresentSoftwareFrame 会跳过贴图 → 保持原行为。
         if (m_gpuDefault && !firstUrl.empty() && firstUrl != L"about:home") {
             m_pendingFirstNav = firstUrl;
-            m_pendingFirstNavPush = true;
+            m_pendingFirstNavPush = pushFirstHistory;
             // 真机实测(第一版):GpuPanel 的 Loaded 从未到达 → 启动落到兜底定时器 → 又变回两次加载。
             //   原因:Visibility=Collapsed 的元素不参与 measure/arrange,既不 Loaded 也不 SizeChanged。
             //   故这里就把面板设为可见(第一帧 GPU 内容前它是透明的,盖在 RenderImage 上不影响软件路径)。
@@ -1699,7 +1772,7 @@ MainPage::MainPage()
             ArmStartupNavTimer();
             HookGpuPanelForStartup();
         } else {
-            NavigateTo(ref new String(firstUrl.c_str()), true);
+            NavigateTo(ref new String(firstUrl.c_str()), pushFirstHistory);
         }
     }
 }
@@ -2325,22 +2398,323 @@ void MainPage::LoadData()
 {
     std::wstring d = LocalStateDir();
     if (d.empty()) return;
-    m_bookmarks = ReadEntries(d + L"\\bookmarks.tsv");
-    m_historyList = ReadEntries(d + L"\\history.tsv");
-    m_downloads = ReadEntries(d + L"\\downloads.tsv");
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    m_bookmarkStore.load(WideToUtf8(d + L"\\bookmarks.json"),
+        WideToUtf8(d + L"\\bookmarks.tsv"), "local", now);
+    RefreshBookmarkProjection();
+    m_historyStore.load(WideToUtf8(d + L"\\history.json"),
+        WideToUtf8(d + L"\\history.tsv"), now);
+    RefreshHistoryProjection();
+    m_downloadStoreLoaded = false;
+    {
+        using Windows::Data::Json::JsonArray;
+        using Windows::Data::Json::JsonObject;
+        const std::wstring jsonPath = d + L"\\downloads.json";
+        std::ifstream input(WideToUtf8(jsonPath), std::ios::binary | std::ios::ate);
+        if (input) {
+            const auto size = input.tellg();
+            if (size > 0 && size <= 256 * 1024) {
+                input.seekg(0);
+                std::string payload(static_cast<size_t>(size), '\0');
+                input.read(&payload[0], size);
+                input.close();
+                try {
+                    auto root = JsonObject::Parse(ref new String(Utf8ToWide(payload).c_str()));
+                    if (root->GetNamedNumber("schema") == 1) {
+                        std::vector<DownloadRecord> records;
+                        auto array = root->GetNamedArray("downloads");
+                        const unsigned count = array->Size < DownloadStateMachine::kMaxRecords
+                            ? array->Size : static_cast<unsigned>(DownloadStateMachine::kMaxRecords);
+                        for (unsigned i = 0; i < count; ++i) {
+                            auto item = array->GetAt(i)->GetObject();
+                            DownloadRecord record;
+                            record.id = WideToUtf8(std::wstring(item->GetNamedString("id")->Data()));
+                            record.url = WideToUtf8(std::wstring(item->GetNamedString("url")->Data()));
+                            record.filename = WideToUtf8(std::wstring(item->GetNamedString("filename")->Data()));
+                            const int state = static_cast<int>(item->GetNamedNumber("state"));
+                            record.errorCode = static_cast<int>(item->GetNamedNumber("errorCode"));
+                            record.bytes = static_cast<std::uint64_t>(item->GetNamedNumber("bytes"));
+                            record.updatedAt = static_cast<std::int64_t>(item->GetNamedNumber("updatedAt"));
+                            bool duplicate = false;
+                            for (const auto& prior : records) if (prior.id == record.id) duplicate = true;
+                            if (duplicate || record.id.empty() || record.url.empty() || record.filename.empty() ||
+                                state < 0 || state > 2 || record.bytes > 0xffffffffULL || record.updatedAt < 0) continue;
+                            record.state = static_cast<DownloadState>(state);
+                            records.push_back(record);
+                        }
+                        m_downloadStore = DownloadStateMachine(records);
+                        m_downloadStore.recoverInterrupted(now);
+                        m_downloadStoreLoaded = true;
+                        SaveDownloads();
+                    }
+                } catch (...) {}
+            }
+        } else {
+            std::vector<DownloadRecord> records;
+            for (const auto& entry : ReadEntries(d + L"\\downloads.tsv")) {
+                if (records.size() >= DownloadStateMachine::kMaxRecords) break;
+                if (entry.url.empty() || entry.title.empty()) continue;
+                DownloadRecord record;
+                record.id = "download-" + std::to_string(records.size() + 1);
+                record.url = WideToUtf8(entry.url);
+                record.filename = WideToUtf8(entry.title);
+                record.updatedAt = now;
+                if (entry.extra.find(L"Done") == 0 || entry.extra.find(L"已完成") == 0) {
+                    record.state = DownloadState::Completed;
+                } else {
+                    record.state = DownloadState::Failed;
+                    const auto open = entry.extra.find(L'(');
+                    const auto close = entry.extra.find(L')', open);
+                    if (open != std::wstring::npos && close != std::wstring::npos)
+                        record.errorCode = _wtoi(entry.extra.substr(open + 1, close - open - 1).c_str());
+                }
+                records.push_back(record);
+            }
+            m_downloadStore = DownloadStateMachine(records);
+            m_downloadStoreLoaded = true;
+            SaveDownloads();
+        }
+    }
+    RefreshDownloadProjection();
 }
-void MainPage::SaveBookmarks() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\bookmarks.tsv", m_bookmarks); }
-void MainPage::SaveHistory()   { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\history.tsv", m_historyList); }
-void MainPage::SaveDownloads() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\downloads.tsv", m_downloads); }
+void MainPage::SaveBookmarks() {
+    m_bookmarkStore.save();
+}
+void MainPage::RefreshBookmarkProjection() {
+    m_bookmarks.clear();
+    for (const auto& bookmark : m_bookmarkStore.activeBookmarks()) {
+        Entry entry;
+        entry.url = Utf8ToWide(bookmark.url);
+        entry.title = Utf8ToWide(bookmark.title);
+        m_bookmarks.push_back(entry);
+    }
+}
+void MainPage::SaveHistory() { m_historyStore.save(); }
+void MainPage::SaveDownloads() {
+    if (!m_downloadStoreLoaded) return;
+    const std::wstring directory = LocalStateDir();
+    if (directory.empty()) return;
+    using Windows::Data::Json::JsonArray;
+    using Windows::Data::Json::JsonObject;
+    using Windows::Data::Json::JsonValue;
+    try {
+        auto root = ref new JsonObject();
+        root->SetNamedValue("schema", JsonValue::CreateNumberValue(1));
+        root->SetNamedValue("nextId", JsonValue::CreateNumberValue(static_cast<double>(m_downloadStore.nextId())));
+        auto array = ref new JsonArray();
+        for (const auto& record : m_downloadStore.records()) {
+            auto item = ref new JsonObject();
+            item->SetNamedValue("id", JsonValue::CreateStringValue(ref new String(Utf8ToWide(record.id).c_str())));
+            item->SetNamedValue("url", JsonValue::CreateStringValue(ref new String(Utf8ToWide(record.url).c_str())));
+            item->SetNamedValue("filename", JsonValue::CreateStringValue(ref new String(Utf8ToWide(record.filename).c_str())));
+            item->SetNamedValue("state", JsonValue::CreateNumberValue(static_cast<int>(record.state)));
+            item->SetNamedValue("errorCode", JsonValue::CreateNumberValue(record.errorCode));
+            item->SetNamedValue("bytes", JsonValue::CreateNumberValue(static_cast<double>(record.bytes)));
+            item->SetNamedValue("updatedAt", JsonValue::CreateNumberValue(static_cast<double>(record.updatedAt)));
+            array->Append(item);
+        }
+        root->SetNamedValue("downloads", array);
+        const std::string payload = WideToUtf8(std::wstring(root->Stringify()->Data()));
+        if (payload.size() > 256 * 1024) return;
+        const std::wstring finalPath = directory + L"\\downloads.json";
+        const std::wstring tempPath = finalPath + L".tmp";
+        {
+            std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
+            if (!output) return;
+            output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            output.flush();
+            if (!output) {
+                output.close();
+                DeleteFileW(tempPath.c_str());
+                return;
+            }
+        }
+        if (!MoveFileExW(tempPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tempPath.c_str());
+    } catch (...) {}
+}
+
+void MainPage::RefreshDownloadProjection() {
+    m_downloads.clear();
+    for (const auto& record : m_downloadStore.records()) {
+        Entry entry;
+        entry.url = Utf8ToWide(record.url);
+        entry.title = Utf8ToWide(record.filename);
+        if (record.state == DownloadState::Active)
+            entry.extra = W8(L"下载中", L"Downloading");
+        else if (record.state == DownloadState::Completed)
+            entry.extra = W8(L"已完成  ", L"Done  ") + std::to_wstring(record.bytes / 1024) + L" KB";
+        else
+            entry.extra = W8(L"失败 (", L"Failed (") + std::to_wstring(record.errorCode) + L")";
+        m_downloads.push_back(entry);
+    }
+}
+
+static std::wstring FormatHistoryTimestamp(std::int64_t milliseconds)
+{
+    const std::time_t seconds = static_cast<std::time_t>(milliseconds / 1000);
+    std::tm local {};
+#if defined(_WIN32) || defined(_MSC_VER)
+    if (localtime_s(&local, &seconds) != 0) return L"";
+#else
+    if (!localtime_r(&seconds, &local)) return L"";
+#endif
+    wchar_t buffer[32] = L"";
+    swprintf(buffer, 32, L"%04d-%02d-%02d %02d:%02d",
+        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min);
+    return buffer;
+}
+
+void MainPage::RefreshHistoryProjection() {
+    m_historyList.clear();
+    for (const auto& record : m_historyStore.records()) {
+        Entry entry;
+        entry.url = Utf8ToWide(record.url);
+        entry.title = Utf8ToWide(record.title);
+        entry.extra = FormatHistoryTimestamp(record.visitedAt);
+        m_historyList.push_back(entry);
+    }
+}
+
+static constexpr size_t kMaxPersistedTabs = 12;
+static constexpr size_t kMaxPersistedNavEntries = 12;
+static constexpr size_t kMaxPersistedUrlLength = 384;
+static constexpr size_t kMaxPersistedTitleLength = 192;
+static constexpr size_t kMaxTabsFileBytes = 96 * 1024;
+
+static std::wstring ClampPersistedTabText(const std::wstring& text, size_t limit)
+{
+    if (text.size() <= limit) return text;
+    size_t end = limit;
+    if (end > 0 && text[end - 1] >= 0xd800 && text[end - 1] <= 0xdbff) --end;
+    return text.substr(0, end);
+}
+
+void MainPage::SaveTabs()
+{
+    using Windows::Data::Json::JsonArray;
+    using Windows::Data::Json::JsonObject;
+    using Windows::Data::Json::JsonValue;
+    std::wstring dir = LocalStateDir();
+    if (dir.empty() || m_tabs.empty()) return;
+    try {
+        auto root = ref new JsonObject();
+        root->SetNamedValue("schema", JsonValue::CreateNumberValue(1));
+        const size_t count = m_tabs.size() < kMaxPersistedTabs ? m_tabs.size() : kMaxPersistedTabs;
+        const int persistedActive = m_activeTab >= 0 && static_cast<size_t>(m_activeTab) >= count ? 0 : m_activeTab;
+        root->SetNamedValue("activeTab", JsonValue::CreateNumberValue(persistedActive));
+        auto tabs = ref new JsonArray();
+        for (size_t i = 0; i < count; ++i) {
+            const size_t sourceIndex = persistedActive == 0 && static_cast<size_t>(m_activeTab) >= count && i == 0
+                ? static_cast<size_t>(m_activeTab) : i;
+            if (sourceIndex >= m_tabs.size()) continue;
+            const Tab& tab = m_tabs[sourceIndex];
+            auto item = ref new JsonObject();
+            item->SetNamedValue("url", JsonValue::CreateStringValue(ref new String(
+                ClampPersistedTabText(tab.currentUrl, kMaxPersistedUrlLength).c_str())));
+            item->SetNamedValue("title", JsonValue::CreateStringValue(ref new String(
+                ClampPersistedTabText(tab.currentTitle, kMaxPersistedTitleLength).c_str())));
+            auto nav = ref new JsonArray();
+            const size_t navCount = tab.navStack.size() < kMaxPersistedNavEntries ? tab.navStack.size() : kMaxPersistedNavEntries;
+            for (size_t n = 0; n < navCount; ++n)
+                nav->Append(JsonValue::CreateStringValue(ref new String(
+                    ClampPersistedTabText(tab.navStack[n], kMaxPersistedUrlLength).c_str())));
+            item->SetNamedValue("nav", nav);
+            int navIndex = tab.navIndex;
+            if (navIndex >= static_cast<int>(navCount)) navIndex = static_cast<int>(navCount) - 1;
+            if (navIndex < -1) navIndex = -1;
+            item->SetNamedValue("navIndex", JsonValue::CreateNumberValue(navIndex));
+            item->SetNamedValue("scale", JsonValue::CreateNumberValue(tab.viewport.scale));
+            item->SetNamedValue("scrollX", JsonValue::CreateNumberValue(tab.viewport.scrollX));
+            item->SetNamedValue("scrollY", JsonValue::CreateNumberValue(tab.viewport.scrollY));
+            tabs->Append(item);
+        }
+        root->SetNamedValue("tabs", tabs);
+        std::string payload = WideToUtf8(std::wstring(root->Stringify()->Data()));
+        if (payload.size() > kMaxTabsFileBytes) return;
+        const std::wstring finalPath = dir + L"\\tabs.json";
+        const std::wstring tempPath = dir + L"\\tabs.json.tmp";
+        {
+            std::ofstream output(WideToUtf8(tempPath), std::ios::binary | std::ios::trunc);
+            if (!output) return;
+            output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            output.flush();
+            if (!output) return;
+        }
+        if (!MoveFileExW(tempPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tempPath.c_str());
+    } catch (...) {}
+}
+
+void MainPage::LoadTabs()
+{
+    using Windows::Data::Json::JsonObject;
+    using Windows::Data::Json::JsonValueType;
+    m_tabs.clear();
+    m_nextTabId = 1;
+    std::wstring dir = LocalStateDir();
+    if (!dir.empty()) {
+        try {
+            std::ifstream input(WideToUtf8(dir + L"\\tabs.json"), std::ios::binary | std::ios::ate);
+            if (input) {
+                const std::streamsize size = input.tellg();
+                if (size > 0 && size <= static_cast<std::streamsize>(kMaxTabsFileBytes)) {
+                    input.seekg(0);
+                    std::string payload(static_cast<size_t>(size), '\0');
+                    input.read(&payload[0], size);
+                    auto root = JsonObject::Parse(ref new String(Utf8ToWide(payload).c_str()));
+                    if (root->GetNamedNumber("schema") == 1) {
+                        auto tabs = root->GetNamedArray("tabs");
+                        const unsigned int count = tabs->Size < kMaxPersistedTabs ? tabs->Size : static_cast<unsigned int>(kMaxPersistedTabs);
+                        for (unsigned int i = 0; i < count; ++i) {
+                            try {
+                                auto value = tabs->GetAt(i);
+                                if (value->ValueType != JsonValueType::Object) continue;
+                                auto item = value->GetObject();
+                                Tab tab;
+                                tab.id = m_nextTabId++;
+                                tab.currentUrl = ClampPersistedTabText(std::wstring(item->GetNamedString("url")->Data()), kMaxPersistedUrlLength);
+                                if (tab.currentUrl.empty()) continue;
+                                tab.currentTitle = ClampPersistedTabText(std::wstring(item->GetNamedString("title")->Data()), kMaxPersistedTitleLength);
+                                if (item->HasKey("nav")) {
+                                    auto nav = item->GetNamedArray("nav");
+                                    const unsigned int navCount = nav->Size < kMaxPersistedNavEntries ? nav->Size : static_cast<unsigned int>(kMaxPersistedNavEntries);
+                                    for (unsigned int n = 0; n < navCount; ++n)
+                                        tab.navStack.push_back(ClampPersistedTabText(std::wstring(nav->GetAt(n)->GetString()->Data()), kMaxPersistedUrlLength));
+                                }
+                                if (tab.navStack.empty()) tab.navStack.push_back(tab.currentUrl);
+                                tab.navIndex = static_cast<int>(item->GetNamedNumber("navIndex"));
+                                if (tab.navIndex >= static_cast<int>(tab.navStack.size())) tab.navIndex = static_cast<int>(tab.navStack.size()) - 1;
+                                if (tab.navIndex < -1) tab.navIndex = -1;
+                                tab.viewport.scale = static_cast<float>(item->GetNamedNumber("scale"));
+                                tab.viewport.scrollX = static_cast<int>(item->GetNamedNumber("scrollX"));
+                                tab.viewport.scrollY = static_cast<int>(item->GetNamedNumber("scrollY"));
+                                m_tabs.push_back(tab);
+                            } catch (...) {}
+                        }
+                        m_activeTab = static_cast<int>(root->GetNamedNumber("activeTab"));
+                    }
+                }
+            }
+        } catch (...) {}
+    }
+    if (m_tabs.empty()) {
+        Tab tab;
+        tab.id = m_nextTabId++;
+        tab.currentUrl = g_homeUrl;
+        m_tabs.push_back(tab);
+    }
+    if (m_activeTab < 0 || m_activeTab >= static_cast<int>(m_tabs.size())) m_activeTab = 0;
+}
 
 void MainPage::AddHistory(const std::wstring& url, const std::wstring& title)
 {
     if (url.empty() || url == L"about:home") return;
-    m_historyList.erase(std::remove_if(m_historyList.begin(), m_historyList.end(),
-        [&](const Entry& e) { return e.url == url; }), m_historyList.end());
-    Entry e; e.url = url; e.title = title.empty() ? url : title;
-    m_historyList.insert(m_historyList.begin(), e);
-    if (m_historyList.size() > 300) m_historyList.resize(300);
+    m_historyStore.add(WideToUtf8(url), WideToUtf8(title.empty() ? url : title),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    RefreshHistoryProjection();
     SaveHistory();
 }
 bool MainPage::IsBookmarked(const std::wstring& url)
@@ -2358,6 +2732,9 @@ void MainPage::UpdateNavButtons()
 void MainPage::SetLoading(bool loading)
 {
     m_loading = loading;
+    if (loading)
+        m_lastLoadOk = false;
+    UpdateLockIcon();
     const auto strip = loading ? Windows::UI::Xaml::Visibility::Visible
                                : Windows::UI::Xaml::Visibility::Collapsed;
     Progress->IsIndeterminate = loading;
@@ -2417,13 +2794,47 @@ void MainPage::OnDisplayAwakeTick(Platform::Object^ sender, Platform::Object^ e)
     m_displayRequestActive = false;
 }
 
-void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
+static int IsNavigationCancelled(void* flag)
+{
+    return static_cast<std::atomic<bool>*>(flag)->load(std::memory_order_relaxed);
+}
+
+void MainPage::SignalNavigationCancellation()
+{
+    if (m_navigationCancelled) {
+        m_navigationCancelled->store(true, std::memory_order_relaxed);
+        m_navigationCancelled.reset();
+    }
+}
+
+void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpuStartup,
+                          TabViewport savedViewport)
 {
     HoldDisplayAwake();
-    if (m_loading) return;
-
+    m_selectingEndpoint = false;
+    ClosePdf();
     std::wstring wurl = url ? std::wstring(url->Data()) : L"about:home";
     const bool isHome = wurl.empty() || wurl == L"about:home";
+    if (wurl == L"about:search") {
+        try {
+            UrlBox->Focus(Windows::UI::Xaml::FocusState::Programmatic);
+            UrlBox->SelectAll();
+        } catch (...) {}
+        return;
+    }
+    SignalNavigationCancellation();
+    InvalidateUploadStaging();
+    m_interacting = false;
+    if (m_loadWatchdog) m_loadWatchdog->Stop();
+    if (!m_pendingFirstNav.empty()) {
+        if (!isHome) {
+            m_pendingFirstNav = wurl;
+            m_pendingFirstNavPush = pushHistory;
+            HideSuggestions();
+            return;
+        }
+        CancelPendingFirstNav();
+    }
 
     // Apotheosis (M4): GPU 优先 —— 本次会话的第一次网络导航,先起 GPU 再加载,首个会话就带合成
     //   (引擎侧 setAcceleratedCompositingEnabled/setForceCompositingMode 只在 buildSession 里按
@@ -2432,11 +2843,11 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
     //   这里拦截而不是只在启动时拦截:主页是 about:home 时,第一次网络导航来自用户输入/点击。
     //   about:home 保持软件路径(无会话/无合成)。GpuInit 失败 → g_gpuActive 仍 false → 同一次导航
     //   照旧走 Cairo(零回归)。EnableGpu 的回调(成功或失败)负责把这次导航发出去。
-    if (!isHome && m_gpuDefault && !m_gpuOn && !m_gpuAutoTried && !m_gpuStartupBegun) {
+    if (allowGpuStartup && !isHome && m_gpuDefault && !m_gpuOn && !m_gpuAutoTried && !m_gpuStartupBegun) {
         m_pendingFirstNav = wurl;
         m_pendingFirstNavPush = pushHistory;
         HideSuggestions();
-        SetLoading(true);      // GpuInit 期间(几百 ms)显示进度条,并挡住重复点/回车(m_loading 早退)
+        SetLoading(true);      // GPU 初始化期间仍可替换待发网址或停止加载
         // Apotheosis (2026-09-03 崩溃修复): 这条路径是新装后"首次输入网址回车"的实际触发点——此时
         //   about:home 从未进过上面构造期的 GPU-first 分支,GpuPanel 还是 Collapsed/从未 arrange 过。
         //   原代码在这里直接把面板设 Visible 就同步 StartupGpuThenNav() 起 GPU,面板此刻尺寸仍是
@@ -2504,7 +2915,11 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
     //   new size IS the relayout. Empty for a successful network load, i.e. a live session.
     auto staticHtml = std::make_shared<std::string>(homeHtml);
 
-    WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq]() {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_navigationCancelled = cancelled;
+    WebEngine::instance().post([disp, self, surl, isHome, homeHtml, staticHtml, mySeq, cancelled, savedViewport]() {
+        if (cancelled->load(std::memory_order_relaxed)) return;
+        const std::string logUrl = Apotheosis::UrlHostForLog(surl);
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         // Apotheosis (crash fix, 0.1.9.49): read the viewport ONCE, here, and use that one pair for
         //   every engine call below and for the present. kW/kH move on the UI thread, so reading
@@ -2512,6 +2927,8 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
         const int ew = kW, eh = kH;
         NoteEngineFrameSize(ew, eh);   // all three calls below set the engine's viewport to it
         int rc = -999;
+        bool contentHandled = false;
+        float restoredScale = 0.0f;
         bool loadOk = false;   // 网络加载是否真成功(区别于错误页渲染成功),决定是否进历史
         bool sessionActive = false;   // 是否建立了引擎常驻会话(决定点击转发/翻页按钮)
         int comp = 0;                 // 本页合成是否在跑(根图层已附)→ UI 侧据此选 GPU 面/软件面
@@ -2524,21 +2941,25 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
                 loadOk = (rc == 0);
                 title = W8(L"主页", L"Home");
             } else {
-                WriteStage(("before-load " + surl).c_str());
-                WriteMemLog("before-load url=" + surl + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
-                int netRc = WebCoreSessionLoad(surl.c_str(), ew, eh, rgba->data());   // 常驻会话加载
+                WriteStage(("before-load " + logUrl).c_str());
+                WriteMemLog("before-load url=" + logUrl + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
+                int netRc = WebCoreSessionLoadInterruptible(surl.c_str(), ew, eh, rgba->data(),
+                    IsNavigationCancelled, cancelled.get());
+                if (cancelled->load(std::memory_order_relaxed)) return;
                 // Apotheosis (M4): peak right after the load, still before title/diag/compositing
                 // queries — if the OS kills us in those, mem.txt already carries the number.
-                WriteMemLog("mem-loading url=" + surl + " " + MemSnapshot());
+                WriteMemLog("mem-loading url=" + logUrl + " " + MemSnapshot());
                 char t[512] = ""; WebCoreGetTitle(t, sizeof t);
                 char diag[4096] = ""; WebCoreGetDiag(diag, sizeof diag);
                 char err[512] = ""; WebCoreGetLastError(err, sizeof err);   // curl 错误码+描述(失败时)
-                try { comp = WebCoreEnableCompositing(); } catch (...) {}   // M1 验证:合成是否在跑(根图层已附)
+                if (netRc == 0) {
+                    try { comp = WebCoreEnableCompositing(); } catch (...) {}
+                }
                 // 失败原因也写进 stage.txt(原来只进错误页,拉不到)→ 远程诊断"加载失败"必看。
-                WriteStage(("after-load url=" + surl + " rc=" + std::to_string(netRc)
+                WriteStage(("after-load url=" + logUrl + " rc=" + std::to_string(netRc)
                             + " compositing=" + std::to_string(comp)
                             + "\nERR: " + err + "\ndiag: " + diag).c_str());
-                WriteMemLog("after-load url=" + surl + " rc=" + std::to_string(netRc)
+                WriteMemLog("after-load url=" + logUrl + " rc=" + std::to_string(netRc)
                             + " " + MemSnapshot() + EngineMemStats());   // Apotheosis (M4)
                 SampleMemoryPressure();   // Apotheosis: a load is where the level actually moves
                 if (netRc == 0) {
@@ -2554,6 +2975,23 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
                     char fu[1024] = "";
                     if (WebCoreGetUrl(fu, sizeof fu) > 0 && fu[0])
                         finalUrl = Utf8ToWide(fu);
+                    if (savedViewport.scale > 0 && (finalUrl.empty() || finalUrl == Utf8ToWide(surl))
+                        && !IsNavigationCancelled(cancelled.get())) {
+                        if (savedViewport.scale == 1.0f
+                            || WebCoreSetPageScale(savedViewport.scale, 0, 0, rgba->data()) == 0) {
+                            restoredScale = savedViewport.scale;
+                            int x = 0, y = 0, viewWidth = 0, viewHeight = 0;
+                            if (savedViewport.width > 0 && savedViewport.height > 0
+                                && WebCoreGetScrollState(&x, &y, nullptr, nullptr, &viewWidth, &viewHeight) == 0
+                                && viewWidth == savedViewport.width && viewHeight == savedViewport.height
+                                && (x != savedViewport.scrollX || y != savedViewport.scrollY)) {
+                                WebCoreScrollBy(savedViewport.scrollX - x, savedViewport.scrollY - y,
+                                    rgba->data());
+                            }
+                        }
+                    }
+                } else if (netRc == WEBCORE_LOAD_HANDLED) {
+                    contentHandled = true;
                 } else {
                     std::string errHtml = MakeErrorHtml(surl, err);
                     *staticHtml = errHtml;   // Apotheosis: re-renderable on a rotation, like the start page
@@ -2563,6 +3001,8 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
                 }
             }
         } catch (...) { rc = -1000; loadOk = false; title = W8(L"渲染异常", L"Render error"); }
+
+        if (cancelled->load(std::memory_order_relaxed)) return;
 
         // 取链接命中表(渲染时已提取到驱动 g_links,这里在引擎线程读出)。
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
@@ -2577,17 +3017,29 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
             }
         } catch (...) {}
 
-        DrainUIRequests(disp, self);   // 0.1.9:页面加载期间脚本也可能弹 alert / 开文件选择
+        DrainUIRequests(disp, self, mySeq);   // 0.1.9:页面加载期间脚本也可能弹 alert / 开文件选择
 
+        const int paintPath = WebCoreGetLastPaintPath();
         auto titleCopy = std::make_shared<std::wstring>(title);
         auto finalUrlCopy = std::make_shared<std::wstring>(finalUrl);
         bool ok = (rc == 0);   // 渲染是否成功(决定是否贴图)
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, comp, links, staticHtml, mySeq]() {
+                ref new DispatchedHandler([self, rgba, ew, eh, titleCopy, finalUrlCopy, ok, loadOk, sessionActive, contentHandled, restoredScale, paintPath, links, staticHtml, mySeq, cancelled]() {
                     MainPage^ s = self.Get();
                     if (!s) return;
-                    if (s->m_opSeq != mySeq) return;   // 已被更新操作/看门狗取代,丢弃此迟到回调
+                    if (s->m_opSeq != mySeq || cancelled->load(std::memory_order_relaxed)) return;
+                    s->m_navigationCancelled.reset();
+                    if (contentHandled) {
+                        if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
+                        s->m_sessionActive = false;
+                        s->StopLiveMode();
+                        s->m_staticHtml.clear();
+                        s->m_pageLinks.clear();
+                        s->HideTabSnapshot();
+                        s->SetLoading(false);
+                        return;
+                    }
                     s->AdoptFinalUrl(*finalUrlCopy);   // 0.1.9:先认定最终 URL,再让下面各处用它
                     // Apotheosis (landscape, 0.1.9.43): what a viewport change has to re-render for
                     //   this page, if anything. Empty = a live session, which WebCoreResize handles.
@@ -2604,19 +3056,13 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
                         //   dispatcher 重建/缩放交换链,按作者的线程约定那条路会 std::terminate(真机上
                         //   开第二个标签即崩)。改用 Opacity=0 隐藏 —— 面板留在树里、尺寸不变、不绘制,
                         //   下层 RenderImage 直接透出来(GpuPanel 本来就 IsHitTestVisible=False,不挡点击)。
-                        if (s->m_gpuOn && (sessionActive && comp != 0) != s->m_gpuPresent) {
-                            bool present = (sessionActive && comp != 0);
-                            s->m_gpuPresent = present;
-                            g_directPresent.store(present);
-                            s->GpuPanel->Opacity = present ? 1.0 : 0.0;
-                            s->GpuPanel->IsHitTestVisible = false;
-                            s->RenderImage->Visibility = present
-                                ? Windows::UI::Xaml::Visibility::Collapsed : Windows::UI::Xaml::Visibility::Visible;
-                        }
+                        s->ApplyPaintPath(paintPath);
                         s->PresentSoftwareFrame(rgba, ew, eh);
                         s->m_pageLinks = *links;   // 存当前页链接表供点击命中
                     }
                     s->m_sessionActive = sessionActive;
+                    if (restoredScale > 0)
+                        s->m_pageScale = restoredScale;
                     // Apotheosis (review fix, 0.1.9.48): this load ran the engine's teardown, which
                     //   drops the bottom occlusion together with the session it was measured for.
                     //   Whatever the harness last sent is gone with it, so forget it and hand the
@@ -2627,7 +3073,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory)
                     // 实时渲染:有会话则启动(让动画动、SPA 渐进挂载);无会话(主页/错误页)停。
                     s->m_lastFrameHash = 0;
                     if (sessionActive) s->StartLiveMode(); else s->StopLiveMode();
-                    s->OnNavDone(ref new String(titleCopy->c_str()), ok, loadOk);
+                    s->OnNavDone(ref new String(titleCopy->c_str()), ok, loadOk, restoredScale > 0);
                     // Apotheosis (start page, 0.1.9.52): the viewport can move while this render is in
                     //   flight, and at app start it always does - the first home render is posted from
                     //   the constructor with the compile-time default viewport, and the panel is only
@@ -2662,9 +3108,10 @@ void MainPage::AdoptFinalUrl(const std::wstring& finalUrl)
         m_navStack[m_navIndex] = finalUrl;
 }
 
-void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk)
+void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk, bool restoredZoom)
 {
     if (m_loadWatchdog) m_loadWatchdog->Stop();
+    m_lastLoadOk = loadOk;
     // Apotheosis: 新会话的第一帧已经呈现(GPU 面已 swapBuffers / 软件面已贴图,见调用点),
     //   切换快照的占位使命结束 —— 上面的切面逻辑已按本页真实状态设好 m_gpuPresent。
     HideTabSnapshot();
@@ -2695,8 +3142,10 @@ void MainPage::OnNavDone(Platform::String^ finalTitle, bool ok, bool loadOk)
         return;   // 缩放在重载后的 OnNavDone 应用,避免双重栅格
     }
     // 默认缩放:有会话且默认非 100% 时,按新尺度重栅格(复用捏合提交路径)。
-    if (m_sessionActive && m_defaultZoom != 100)
+    if (m_sessionActive && !restoredZoom && m_defaultZoom != 100)
         PinchCommit(m_defaultZoom / 100.0f, kW / 2, kH / 2);
+    SaveActiveTab();
+    SaveTabs();
     (void)ok;
 }
 
@@ -2705,6 +3154,7 @@ void MainPage::OnLoadWatchdog(Platform::Object^, Platform::Object^)
     if (m_loadWatchdog) m_loadWatchdog->Stop();
     HideTabSnapshot();   // Apotheosis: 完成回调丢了也不能让切换快照永久占着画面
     if (m_loading || m_interacting) {   // 完成回调丢失,强制复位以恢复导航/交互
+        SignalNavigationCancellation();
         ++m_opSeq;                      // 作废这次超时操作的迟到回调,使其回 UI 时被丢弃
         m_interacting = false;
         // 会话状态不可知(加载可能半途):退到无会话,隐藏翻页按钮。下次点击若引擎仍有会话会自洽;
@@ -2821,6 +3271,7 @@ void MainPage::DtapCompleteSecond()
 
 void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     HideSuggestions();   // 点页面即收起地址栏建议下拉(否则只能靠导航/清空关 → "关不掉")
     // 取相对 ContentArea(承接手势/点击的层,始终参与布局)的坐标。★ 不能用 RenderImage:直呈现模式下它被
     //   Collapsed(让位给 GpuPanel),对已塌缩元素 GetPosition 坐标无效 → 点击错位(滚动后点底部却命中顶部)。
@@ -2829,6 +3280,13 @@ void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedR
     auto pt = e->GetPosition(ContentArea);
     int px = -1, py = -1; MapTapToEngine(pt.X, pt.Y, px, py);
     const bool inBounds = (px >= 0 && py >= 0 && px < kW && py < kH);
+    if (m_selectingEndpoint && m_sessionActive && !m_loading && !m_interacting && inBounds) {
+        m_ctxDipX = e->GetPosition(RootGrid).X;
+        m_ctxDipY = e->GetPosition(RootGrid).Y;
+        e->Handled = true;
+        ExtendPageSelection(px, py);
+        return;
+    }
     // Apotheosis (map-site pin, 2026-09-06): the tail of a long press is not a tap. XAML normally
     // raises RightTapped rather than Tapped once a hold has been recognised, but the engine has been
     // given the whole press/hold/release either way - a click on top of it would toggle the map view
@@ -2994,6 +3452,9 @@ void MainPage::OnPageTapped(Platform::Object^, Windows::UI::Xaml::Input::TappedR
 // watchdog, the navigation/title/link resync and the keyboard handling for an engine-side gesture.
 void MainPage::OnPageHolding(Platform::Object^, Windows::UI::Xaml::Input::HoldingRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
+    if (e->HoldingState == Windows::UI::Input::HoldingState::Started)
+        m_selectingEndpoint = false;
     // Apotheosis (diagnostics 2026-09-07): one stage.txt line per Holding event, written
     //   UNCONDITIONALLY here, before any gate, with every gate's answer on it. Until now the only
     //   trace of a hold was the driver's "long-press" line, and that is emitted at the END of
@@ -3100,7 +3561,10 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
     // which opens the context card instead. Negative = the probe never ran (no session/busy).
     auto ctxDragWidget = std::make_shared<int>(-1000);
 
-    WebEngine::instance().post([disp, self, px, py, linkHit, prevUrl, mySeq, longPress, clickCount, ctxUrl, ctxDragWidget]() {
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    m_navigationCancelled = cancelled;
+    WebEngine::instance().post([disp, self, px, py, linkHit, prevUrl, mySeq, longPress, clickCount, ctxUrl, ctxDragWidget, cancelled]() {
+        if (IsNavigationCancelled(cancelled.get())) return;
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         unsigned hashBefore = WebCoreGetFrameHash();
@@ -3153,19 +3617,23 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                     rc = WebCoreLongPressAt(px, py, kLongPressEngineHoldMs,
                                             WEBCORE_LONGPRESS_CONTEXTMENU | WEBCORE_LONGPRESS_DRAG_WIDGET_ONLY,
                                             rgba->data());
+                else if (wantsDrag == 0)
+                    rc = WebCoreSelectWordAt(px, py, rgba->data());
                 else
-                    rc = 0;                  // text (or image): the card, not the engine
+                    rc = wantsDrag;
             } else
-                rc = (clickCount >= 2 ? WebCoreClickAtCount(px, py, clickCount, rgba->data())
-                                      : WebCoreClickAt(px, py, rgba->data()));
+                rc = WebCoreClickAtCountInterruptible(px, py, clickCount, rgba->data(),
+                    IsNavigationCancelled, cancelled.get());
         } catch (...) { rc = -1000; }
+        if (IsNavigationCancelled(cancelled.get())) return;
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         // Apotheosis (crash fix, 0.1.9.49): the viewport this frame was rendered at, read next to
         //   the call that produced it - see PresentSoftwareFrame.
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         unsigned hashAfter = (rc == 0) ? WebCoreGetFrameHash() : hashBefore;
         bool changed = (hashAfter != hashBefore);   // 引擎点击是否改变了画面(区分模态关闭/按钮 vs 死链接)
-        int editable = 0;
-        try { if (rc == 0) editable = WebCoreFocusedEditable(); } catch (...) {}   // 点中的是不是输入框
+        int inputKind = WebCoreInputNone;
+        try { if (rc == 0 && !longPress) inputKind = WebCoreFocusedInputKind(); } catch (...) {}
 
         std::wstring navUrl, title;
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
@@ -3185,19 +3653,19 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
         }
         // 0.1.9:点击最容易触发 <input type=file> / alert —— 在引擎线程把引擎攒下的
         // UI 请求排空并转给 UI 线程。不阻塞、不等答复。
-        DrainUIRequests(disp, self);
+        DrainUIRequests(disp, self, mySeq);
 
         auto titleW = std::make_shared<std::wstring>(title);
         auto navW = std::make_shared<std::wstring>(navUrl);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         bool changedCopy = changed;
-        int editableCopy = editable;
         int ctxRcCopy = ctxRc;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, changedCopy, editableCopy, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, titleW, navW, links, rcCopy, paintPathCopy, changedCopy, inputKind, linkHit, mySeq, ctxUrl, ctxRcCopy, ctxDragWidget, longPress, cancelled]() {
                     MainPage^ s = self.Get(); if (!s) return;
-                    if (s->m_opSeq != mySeq) {
+                    if (s->m_opSeq != mySeq || IsNavigationCancelled(cancelled.get())) {
                         // Apotheosis (review fix, 0.1.9.48): the hold this answer belongs to is over,
                         //   so its pending flag has to go with it - otherwise the next pan or layout
                         //   move traces `ctx dismiss ... pending=1` for a hold that ended long ago,
@@ -3206,8 +3674,13 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                         if (longPress && s->m_ctxPendingSeq == mySeq) s->m_ctxPending = false;
                         return;   // 已被取代/看门狗复位,丢弃迟到回调
                     }
+                    s->m_navigationCancelled.reset();
                     s->m_interacting = false;
                     if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
+                    if (rcCopy == WEBCORE_LOAD_HANDLED) {
+                        s->SetLoading(false);
+                        return;
+                    }
                     // Apotheosis (link context menu, 0.1.9.42): the hold was over a link, so the
                     // page was never touched - there is no frame to apply, no navigation to sync and
                     // no link table to refresh. Open the menu and stop here, unless the gesture
@@ -3230,12 +3703,15 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                                     + " dragWidget=" + std::to_string(*ctxDragWidget)).c_str());
                         s->m_ctxPending = false;
                         if (*ctxDragWidget == 0) {
-                            // Same early-exit shape as the link case above: the page was never
-                            // touched, so there is no frame, navigation or link table to sync, and
-                            // the title the "Working…" write replaced has to come back.
+                            // Apply the selected-word frame without changing the page's URL or title.
                             s->SetLoading(false);
                             s->TitleText->Text = ref new String(s->m_currentTitle.empty() ? L"EdgeHTML Reborn" : s->m_currentTitle.c_str());
+                            if (rcCopy == 0) {
+                                s->ApplyPaintPath(paintPathCopy);
+                                s->PresentSoftwareFrame(rgba, fw, fh);
+                            }
                             if (s->LinkMenu) s->ShowContextMenu(false);
+                            return;
                         }
                     }
                     if (rcCopy == 0) {
@@ -3247,14 +3723,17 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                             s->SetLoading(false);
                             s->NavigateTo(ref new String(linkHit->c_str()), true);
                         } else {
+                            s->ApplyPaintPath(paintPathCopy);
                             s->ApplyEngineFrame(rgba, fw, fh, title, navUrl, links);
                             s->SetLoading(false);
                             // 未导航(in-page):点中可编辑元素则唤起键盘,否则收起。导航了则收起。
-                            if (navW->empty()) { if (editableCopy) s->OpenKeyboard(); else s->CloseKeyboard(); }
-                            else s->CloseKeyboard();
+                            if (navW->empty() && inputKind != WebCoreInputNone)
+                                s->OpenKeyboard(inputKind);
+                            else
+                                s->CloseKeyboard();
                         }
                     } else if (!linkHit->empty()) {
-                        s->SetLoading(false);   // 先清 m_loading 否则 NavigateTo 早退
+                        s->SetLoading(false);
                         s->NavigateTo(ref new String(linkHit->c_str()), true);   // 退回经典导航
                     } else {
                         // 会话丢失(-12 无会话 / -14 帧丢失):清状态、隐藏翻页按钮,避免后续点击空转
@@ -3268,6 +3747,28 @@ void MainPage::ForwardClickToEngine(int px, int py, bool longPress, int clickCou
                 }));
         } catch (...) {}
     });
+}
+
+// Apotheosis: the engine is authoritative about the path that produced a frame.
+// In particular, a failed make-current/swap still returns a complete Cairo frame;
+// switching here before PresentSoftwareFrame makes that fallback visible instead
+// of dropping it under an opaque GpuPanel.
+bool MainPage::ApplyPaintPath(int paintPath)
+{
+    if (paintPath == WEBCORE_PAINT_PATH_NONE)
+        return false;
+    const bool present = paintPath == WEBCORE_PAINT_PATH_GPU_PRESENT;
+    const bool changed = present != m_gpuPresent;
+    m_gpuPresent = present;
+    g_directPresent.store(present);
+    if (GpuPanel) {
+        GpuPanel->Opacity = present ? 1.0 : 0.0;
+        GpuPanel->IsHitTestVisible = false;
+    }
+    if (RenderImage)
+        RenderImage->Visibility = present
+            ? Windows::UI::Xaml::Visibility::Collapsed : Windows::UI::Xaml::Visibility::Visible;
+    return changed;
 }
 
 // 软件模式:把引擎 RGBA 帧贴上 RenderImage。WriteableBitmap 双缓冲复用 —— 原来每帧 ref new 一块
@@ -3360,6 +3861,7 @@ void MainPage::EngineScroll(int dy)
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         try { rc = WebCoreScrollBy(0, dy, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
         if (rc == 0) {
@@ -3373,15 +3875,17 @@ void MainPage::EngineScroll(int dy)
             }
         }
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, links, rcCopy, mySeq]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, links, rcCopy, paintPathCopy, mySeq]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     if (s->m_opSeq != mySeq) return;   // 已被取代/看门狗复位,丢弃迟到回调
                     s->m_interacting = false;
                     if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
                     s->SetLoading(false);
                     if (rcCopy == 0) {
+                        s->ApplyPaintPath(paintPathCopy);
                         s->PresentSoftwareFrame(rgba, fw, fh);
                         s->m_pageLinks = *links;
                         s->m_lastFrameHash = 0;
@@ -3461,7 +3965,7 @@ void MainPage::ApplyPerfLogSetting()
 // 每次成功/失败的导航写一行:时间 URL 结果 + 引擎最近一次 nav 的阶段摘要。引擎线程取数,引擎线程写。
 void MainPage::LogBrowsePerf(const std::wstring& url, bool loadOk)
 {
-    std::string u = WideToUtf8(url);
+    std::string u = Apotheosis::UrlHostForLog(WideToUtf8(url));
     WebEngine::instance().post([u, loadOk]() {
         try {
             char perf[512];
@@ -3571,9 +4075,10 @@ void MainPage::PumpScroll()
     // ★ 提速:滚动期间不再每帧跨 FFI 拷贝链接表(引擎侧也跳过了 extractLinks),present 模式连 WriteableBitmap
     //   都不建(引擎已直呈现到 GpuPanel,BlitToBitmap 本就空转)。链接表在滚动停止后由 SyncLinksAfterScroll 一次性补。
     WebEngine::instance().post([disp, self, dx, dy, mySeq, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try { rc = WebCoreScrollBy(dx, dy, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         // Apotheosis: read back where the engine ended up, in the same engine-thread hop that just
         // scrolled and presented. The engine clamps at the document edges, so what it actually
@@ -3588,12 +4093,14 @@ void MainPage::PumpScroll()
             haveState = (src == 0);
         }
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, mySeq, present, dx, dy, sx, sy, cw, ch, vw, vh, haveState]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, mySeq, dx, dy, sx, sy, cw, ch, vw, vh, haveState]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) { s->m_scrollBusy = false; s->m_scrollAccum = 0; s->m_scrollAccumX = 0; return; }   // 被导航/点击取代,丢弃迟到帧+全部残留位移
                 if (rcCopy == 0) {
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                     if (haveState) { s->m_contentW = cw; s->m_contentH = ch; s->m_viewW = vw; s->m_viewH = vh; }
                     s->EngineScrollFrameApplied(sx, sy, haveState, dx, dy);
@@ -3639,7 +4146,7 @@ void MainPage::PumpNestedScroll()
         // Apotheosis: acquire the buffer up front (same as PumpScroll) — WebCoreWheelAt now presents
         // this delta itself on a consumed (1) return, so it needs a real target even when the
         // WebCoreScrollBy fallback below never runs.
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int wrc = -999;
         // Apotheosis: dx/dy here are scroll-offset deltas (finger up -> content moves down -> positive
         // dy), the same convention WebCoreScrollBy takes below. WebCoreWheelAt instead builds a
@@ -3658,14 +4165,17 @@ void MainPage::PumpNestedScroll()
         if (wrc != 1) {
             try { rc = WebCoreScrollBy(dx, dy, rgba->data()); } catch (...) { rc = -1000; }
         }
+        const int paintPath = (wrc == 1 || rc == 0) ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, mySeq, present, wrc]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, mySeq, wrc]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) { s->m_nestedScrollBusy = false; s->m_nestedAccumX = 0; s->m_nestedAccumY = 0; return; }   // 被导航/点击取代
                 if (wrc == 1 || rcCopy == 0) {
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);   // present 模式:WebCoreWheelAt/ScrollBy 已经直呈现到 GpuPanel
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);   // GPU mode self-skips inside PresentSoftwareFrame
                     s->m_lastFrameHash = 0;
                 }
                 s->m_nestedScrollBusy = false;
@@ -3760,13 +4270,15 @@ void MainPage::PumpDrag()
     unsigned long long myGen = m_dragGen;    // per gesture; a late answer from the previous one is dropped
     bool present = m_gpuPresent;
     WebEngine::instance().post([disp, self, phase, px, py, mySeq, myGen, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try { rc = WebCoreDragAt(phase, px, py, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 1 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, phase, mySeq, myGen, present]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, phase, mySeq, myGen]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) { s->DragReset(); return; }   // 被导航/点击取代
                 if (s->m_dragGen != myGen) return;                     // answer belongs to a finished gesture
@@ -3793,7 +4305,8 @@ void MainPage::PumpDrag()
                 if (rcCopy == 1) {
                     // WebCoreDragAt already composited/presented this frame (direct swap in present
                     // mode), same contract as WebCoreWheelAt — only the software path needs the blit.
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                 }
                 s->m_dragBusy = false;
@@ -3838,20 +4351,23 @@ void MainPage::PumpZoomWheel()
     unsigned long long mySeq = m_opSeq;   // as PumpDrag: not a token of its own, but superseded by one
     bool present = m_gpuPresent;
     WebEngine::instance().post([disp, self, px, py, notches, mySeq, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try { rc = WebCoreZoomWheelAt(px, py, notches, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 1 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, mySeq, present]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, mySeq]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 s->m_zoomWheelBusy = false;
                 if (s->m_opSeq != mySeq) { s->m_zoomWheelNotches = 0; return; }   // navigation/click took over
                 if (rcCopy == 1) {
                     // WebCoreZoomWheelAt already composited/presented this frame in present mode,
                     // same contract as WebCoreWheelAt - only the software path needs the blit.
-                    if (!present) s->PresentSoftwareFrame(rgba, fw, fh);
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                 }
                 if (s->m_zoomWheelNotches) s->PumpZoomWheel();
@@ -3900,6 +4416,7 @@ void MainPage::SyncLinksAfterScroll()
 // so nothing would ever resolve Unknown and the whole gesture would buffer forever.
 void MainPage::OnImageManipStarted(Platform::Object^, Windows::UI::Xaml::Input::ManipulationStartedRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     unsigned long long gen = ++m_nestedScrollGen;
     m_nestedScrollState = NestedScrollState::Unknown;
     m_manipActive = true;   // a finger is on the glass until ManipulationCompleted (incl. inertia)
@@ -4294,6 +4811,7 @@ void MainPage::ApplyEventPresentSetting()
 // 区分点按 vs 拖拽,小位移=Tapped、越阈值=Manipulation,不会冲突)。
 void MainPage::OnImageManipDelta(Platform::Object^, Windows::UI::Xaml::Input::ManipulationDeltaRoutedEventArgs^ e)
 {
+    if (m_pdfViewer) return;
     // Apotheosis (link context menu, 0.1.9.42): the finger is moving, so whatever this gesture
     // started as, it is a pan or a pinch now - a link menu must not appear on top of it. XAML's own
     // HoldingState::Canceled says the same thing (OnPageHolding), but it is not guaranteed to have
@@ -4777,6 +5295,7 @@ void MainPage::EndGesture(GestureEnd reason)
 // 捏合结束:把累计缩放提交给引擎(WebCoreSetPageScale 按新尺度重栅格 → 文字清晰),回 UI 后复位变换 + 显示清晰帧。
 void MainPage::OnImageManipCompleted(Platform::Object^, Windows::UI::Xaml::Input::ManipulationCompletedRoutedEventArgs^)
 {
+    if (m_pdfViewer) return;
     // Apotheosis (d982774): reset the nested-scroll gesture state regardless of pinch/pan — bumping
     // the generation also drops any WebCoreIsScrollableAt answer for this gesture that is still in
     // flight when it lands (OnImageManipStarted checks it against m_nestedScrollGen).
@@ -4855,10 +5374,12 @@ void MainPage::PinchCommit(float newScale, int focalX, int focalY)
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         try { rc = WebCoreSetPageScale(newScale, focalX, focalY, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, newScale, mySeq, present]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, newScale, mySeq]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 // Apotheosis (2837ce0 review item 2) — "the view jumps somewhere else a few seconds
                 //   after a pinch". Everything below used to sit BEHIND the m_opSeq guard, i.e. a
@@ -4900,8 +5421,10 @@ void MainPage::PinchCommit(float newScale, int focalX, int focalY)
                                 + " current=" + std::to_string(s->m_opSeq == mySeq ? 1 : 0)
                                 + " dropped pre-zoom scroll cache");
                 if (s->m_opSeq != mySeq) return;            // 被新操作取代,丢弃迟到帧
-                if (rcCopy == 0)
+                if (rcCopy == 0) {
+                    s->ApplyPaintPath(paintPathCopy);
                     s->PresentSoftwareFrame(rgba, fw, fh);   // present 模式:引擎已 swapBuffers 到 GpuPanel,内部自跳过
+                }
                 // 复位实时变换(新帧已是按新尺度渲染的清晰图;变换归一,避免叠加二次缩放)。
                 s->m_zoomTransform = nullptr;
                 // Apotheosis (review 2026-09-04 item 1): drop the preview through the one place
@@ -5086,8 +5609,27 @@ void MainPage::OnGpuSizeWaitTimer(Platform::Object^, Platform::Object^)
 }
 
 // ---- 输入法/屏幕键盘 ----
-void MainPage::OpenKeyboard()
+void MainPage::OpenKeyboard(int inputKind)
 {
+    using namespace Windows::UI::Xaml::Input;
+    InputScopeNameValue value = InputScopeNameValue::Default;
+    switch (inputKind) {
+    case WebCoreInputSearch: value = InputScopeNameValue::Search; break;
+    case WebCoreInputEmail: value = InputScopeNameValue::EmailSmtpAddress; break;
+    case WebCoreInputNumber: value = InputScopeNameValue::Number; break;
+    case WebCoreInputTelephone: value = InputScopeNameValue::TelephoneNumber; break;
+    case WebCoreInputUrl: value = InputScopeNameValue::Url; break;
+    case WebCoreInputPassword: value = InputScopeNameValue::Password; break;
+    }
+    auto scope = ref new InputScope();
+    auto name = ref new InputScopeName();
+    name->NameValue = value;
+    scope->Names->Append(name);
+    ImeBox->InputScope = scope;
+    const bool predictive = inputKind == WebCoreInputText || inputKind == WebCoreInputSearch;
+    ImeBox->IsTextPredictionEnabled = predictive;
+    ImeBox->IsSpellCheckEnabled = predictive;
+
     m_imeOpen = true;
     m_imeSyncing = true;
     ImeBox->Text = ref new String(L"");
@@ -5097,7 +5639,11 @@ void MainPage::OpenKeyboard()
 }
 void MainPage::CloseKeyboard()
 {
-    m_imeOpen = false;
+    if (m_imeOpen) {
+        m_imeOpen = false;
+        m_lastImeText.clear();
+        ImeBox->Text = ref new String(L"");
+    }
     // 地址栏键盘并不经过 ImeBox，不能因 m_imeOpen=false 而漏掉 TryHide；否则菜单关闭后会重新露出。
     try { Windows::UI::ViewManagement::InputPane::GetForCurrentView()->TryHide(); } catch (...) {}
 }
@@ -5132,19 +5678,14 @@ void MainPage::OnImeTextChanged(Platform::Object^, Windows::UI::Xaml::Controls::
     }
     if (m_imeSyncing || !m_imeOpen || !m_sessionActive) return;
     std::wstring cur = ImeBox->Text ? std::wstring(ImeBox->Text->Data()) : L"";
-    std::wstring prev = m_lastImeText;
+    const std::wstring& prev = m_lastImeText;
     if (cur == prev) return;
-    if (cur.size() > prev.size() && cur.compare(0, prev.size(), prev) == 0) {
-        SendKeyToEngine(0, ref new String(cur.substr(prev.size()).c_str()));   // 末尾追加
-    } else if (cur.size() < prev.size() && prev.compare(0, cur.size(), cur) == 0) {
-        int n = static_cast<int>(prev.size() - cur.size());
-        for (int i = 0; i < n; ++i) SendKeyToEngine(2, nullptr);   // 末尾退格
-    } else {
-        // 复杂编辑/IME 重排:简化为整体替换(退完旧的再插新的)。
-        for (size_t i = 0; i < prev.size(); ++i) SendKeyToEngine(2, nullptr);
-        if (!cur.empty()) SendKeyToEngine(0, ref new String(cur.c_str()));
-    }
-    m_lastImeText = cur;
+
+    size_t prefix = std::mismatch(prev.begin(), prev.end(), cur.begin(), cur.end()).first - prev.begin();
+    if (prefix && prev[prefix - 1] >= 0xd800 && prev[prefix - 1] <= 0xdbff)
+        --prefix;  // Do not split a UTF-16 surrogate pair.
+    SendKeyToEngine(0, ref new String(cur.c_str() + prefix), WideToUtf8(prev.substr(prefix)));
+    m_lastImeText = std::move(cur);
 }
 void MainPage::OnImeKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRoutedEventArgs^ e)
 {
@@ -5157,9 +5698,17 @@ void MainPage::OnImeKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRout
         SendKeyToEngine(2, nullptr);   // 缓冲空时退格(TextChanged 不触发)
     }
 }
-void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
+void MainPage::SendKeyToEngine(int kind, Platform::String^ text, const std::string& oldSuffix)
 {
-    if (!m_sessionActive) return;
+    if (!m_sessionActive || m_loading) return;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+    if (kind == 1) {
+        cancelled = std::make_shared<std::atomic<bool>>(false);
+        m_navigationCancelled = cancelled;
+        m_interacting = true;
+        SetLoading(true);
+        if (m_loadWatchdog) m_loadWatchdog->Start();
+    }
     CoreDispatcher^ disp = this->Dispatcher;
     Platform::Agile<MainPage^> self(this);
     std::string utf8 = (kind == 0 && text) ? ToUtf8(text) : std::string();
@@ -5167,14 +5716,18 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
     // 回调检查令牌:期间发生导航/切标签/看门狗复位后,迟到的按键帧被丢弃,不再盖掉新页面(此前无防护)。
     unsigned long long mySeq = (kind == 1) ? ++m_opSeq : m_opSeq;
     bool present = m_gpuPresent;
-    WebEngine::instance().post([disp, self, kind, utf8, mySeq, present]() {
-        auto rgba = AcquireEngineBuffer(present);
+    WebEngine::instance().post([disp, self, kind, utf8, oldSuffix, mySeq, present, cancelled]() {
+        if (cancelled && IsNavigationCancelled(cancelled.get())) return;
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999;
         try {
-            if (kind == 0) rc = WebCoreTypeText(utf8.c_str(), rgba->data());
-            else if (kind == 1) rc = WebCoreKeyAction(1, rgba->data());
+            if (kind == 0) rc = WebCoreReplaceImeSuffix(oldSuffix.c_str(), utf8.c_str(), rgba->data());
+            else if (kind == 1) rc = WebCoreKeyActionInterruptible(1, rgba->data(),
+                IsNavigationCancelled, cancelled.get());
             else rc = WebCoreKeyAction(0, rgba->data());
         } catch (...) { rc = -1000; }
+        if (cancelled && IsNavigationCancelled(cancelled.get())) return;
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         // 诊断(imedebug.txt 存在才记):rc=-6/kErrNoDocument → 打字时 canEdit 为 false=丢了可编辑焦点。
         if (ImeDebugEnabled()) {
@@ -5189,14 +5742,22 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
             int lc = WebCoreGetLinkCount();
             for (int i = 0; i < lc; ++i) { int lx=0,ly=0,lw=0,lh=0; char lu[1200]=""; if (WebCoreGetLink(i,&lx,&ly,&lw,&lh,lu,sizeof lu)) { Harness::PageLink pl; pl.x=lx; pl.y=ly; pl.w=lw; pl.h=lh; pl.url=Utf8ToWide(lu); links->push_back(std::move(pl)); } }
         }
-        DrainUIRequests(disp, self);   // 0.1.9:回车提交表单等同样会跑到脚本
+        DrainUIRequests(disp, self, mySeq);   // 0.1.9:回车提交表单等同样会跑到脚本
         auto navW = std::make_shared<std::wstring>(navUrl); auto titleW = std::make_shared<std::wstring>(title);
         int rcCopy = rc; int kindCopy = kind;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, kindCopy, navW, titleW, links, mySeq]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, kindCopy, navW, titleW, links, mySeq, cancelled]() {
                 MainPage^ s = self.Get(); if (!s) return;
-                if (s->m_opSeq != mySeq) return;   // 被导航/点击/看门狗取代,丢弃迟到按键帧
+                if (s->m_opSeq != mySeq || (cancelled && IsNavigationCancelled(cancelled.get()))) return;
+                if (cancelled) {
+                    s->m_navigationCancelled.reset();
+                    s->m_interacting = false;
+                    if (s->m_loadWatchdog) s->m_loadWatchdog->Stop();
+                    s->SetLoading(false);
+                }
                 if (rcCopy != 0) return;
+                s->ApplyPaintPath(paintPathCopy);
                 if (kindCopy == 1 && !navW->empty() && std::wstring(navW->c_str()) != s->m_currentUrl) {
                     s->ApplyEngineFrame(rgba, fw, fh, ref new String(titleW->c_str()), ref new String(navW->c_str()), links);   // 回车导航:同步地址栏/历史
                     s->CloseKeyboard();
@@ -5217,7 +5778,7 @@ void MainPage::SendKeyToEngine(int kind, Platform::String^ text)
 //   present per ~16 ms, with a fallback tick as the safety net for anything not signalled.
 void MainPage::StartLiveMode()
 {
-    if (!m_sessionActive || !m_appForeground) return;
+    if (m_pdfViewer || !m_sessionActive || !m_appForeground) return;
     if (Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible) return;
     if (ActionMenu->Visibility == Windows::UI::Xaml::Visibility::Visible) return;
     if (SettingsPage->Visibility == Windows::UI::Xaml::Visibility::Visible) return;
@@ -5345,10 +5906,11 @@ void MainPage::DispatchLiveFrame()
     WebEngine::instance().post([disp, self, mySeq, present]() {
         MainPage^ s0 = self.Get();
         if (!s0 || !s0->m_appForeground) return;   // 已切后台:别在 PLM 冻结风险下跑 JS+绘制(m_liveBusy 由恢复时 StartLiveMode 清)
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999; unsigned hash = 0; int pending = 0;
         const ULONGLONG t0 = GetTickCount64();
         try { rc = WebCoreLiveTick(rgba->data()); if (rc == 0) { hash = WebCoreGetFrameHash(); pending = WebCoreGetPendingResourceCount(); } } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         // 0.1.9:实时帧也在跑页面脚本(rAF/定时器),alert()/文件选择可能从这里冒出来。
         DrainUIRequests(disp, self);
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
@@ -5360,9 +5922,10 @@ void MainPage::DispatchLiveFrame()
         if (g_perfLogEnabled && (++g_memTickCount % 50) == 0)
             WriteMemLog("mem-tick n=" + std::to_string(g_memTickCount) + " " + MemSnapshot() + EngineMemStats());
         int rcCopy = rc; unsigned hashCopy = hash; int pendingCopy = pending;
+        int paintPathCopy = paintPath;
         try {
             disp->RunAsync(CoreDispatcherPriority::Low,
-                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, hashCopy, pendingCopy, mySeq, present, durMs]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, hashCopy, pendingCopy, mySeq, durMs]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     s->m_liveBusy = false;
                     s->m_lastPresentMs = GetTickCount64();
@@ -5379,7 +5942,8 @@ void MainPage::DispatchLiveFrame()
                     }
                     // Apotheosis (M4): the mem-tick line moved to the engine-thread part of this
                     // tick, where the engine-side numbers can be read (EngineMemStats()).
-                    if (hashCopy == s->m_lastFrameHash) {        // 画面没变:静止不停循环——唤醒随时会来,
+                    const bool pathChanged = s->ApplyPaintPath(paintPathCopy);
+                    if (!pathChanged && hashCopy == s->m_lastFrameHash) {        // 画面没变:静止不停循环——唤醒随时会来,
                         // 只让兜底 tick 逐步降速。还有图片/子资源在途 → 保持快节奏,它们的完成回调
                         // 要 RunLoop::cycle 取。
                         if (pendingCopy > 0) s->m_fallbackStaticTicks = 0;
@@ -5427,13 +5991,13 @@ void MainPage::OnUrlKeyDown(Platform::Object^, Windows::UI::Xaml::Input::KeyRout
 void MainPage::OnHome(Platform::Object^, RoutedEventArgs^) { NavigateTo(ref new String(g_homeUrl.c_str()), true); }
 void MainPage::OnBack(Platform::Object^, RoutedEventArgs^)
 {
-    if (m_loading || m_navIndex <= 0) return;
+    if (m_navIndex <= 0) return;
     --m_navIndex;
     NavigateTo(ref new String(m_navStack[m_navIndex].c_str()), false);
 }
 void MainPage::OnForward(Platform::Object^, RoutedEventArgs^)
 {
-    if (m_loading || m_navIndex >= (int)m_navStack.size() - 1) return;
+    if (m_navIndex < 0 || m_navIndex >= (int)m_navStack.size() - 1) return;
     ++m_navIndex;
     NavigateTo(ref new String(m_navStack[m_navIndex].c_str()), false);
 }
@@ -5443,6 +6007,9 @@ void MainPage::OnHardwareBack(Platform::Object^, Windows::UI::Core::BackRequeste
 {
     using V = Windows::UI::Xaml::Visibility;
     if (OobePanel && OobePanel->Visibility == V::Visible) { e->Handled = true; return; }   // 选语言前拦住,别退出
+    if (m_urlContextFlyout && m_urlContextFlyout->IsOpen) {
+        m_urlContextFlyout->Hide(); e->Handled = true; return;
+    }
     // Apotheosis (link context menu, 0.1.9.42): topmost light-dismiss surface, so it goes first.
     if (LinkMenu && LinkMenu->Visibility == V::Visible) { HideLinkMenu("back"); e->Handled = true; return; }
     if (SuggestPanel && SuggestPanel->Visibility == V::Visible) { HideSuggestions(); e->Handled = true; return; }
@@ -5451,7 +6018,13 @@ void MainPage::OnHardwareBack(Platform::Object^, Windows::UI::Core::BackRequeste
     if (TabSwitcher && TabSwitcher->Visibility == V::Visible) { HideTabSwitcher(); e->Handled = true; return; }
     if (Drawer && Drawer->Visibility == V::Visible) { HideDrawer(); e->Handled = true; return; }
     if (SettingsPage && SettingsPage->Visibility == V::Visible) { HideSettings(); e->Handled = true; return; }
-    if (m_navIndex > 0 && !m_loading) { OnBack(nullptr, nullptr); e->Handled = true; return; }
+    if (m_selectingEndpoint) {
+        m_selectingEndpoint = false;
+        TitleText->Text = ref new String(m_currentTitle.c_str());
+        e->Handled = true;
+        return;
+    }
+    if (m_navIndex > 0) { OnBack(nullptr, nullptr); e->Handled = true; return; }
 }
 void MainPage::OnMenu(Platform::Object^, RoutedEventArgs^) { ShowActionMenu(); }
 
@@ -5524,7 +6097,7 @@ void MainPage::OnPrimaryAction(Platform::Object^, RoutedEventArgs^)
         ToggleBookmark();   // 收藏/取消(内部含保存 + 抽屉可见时刷新列表)
         ActionBtn->Content = (!m_currentUrl.empty() && IsBookmarked(m_currentUrl)) ? L8(L"★ 取消收藏", L"★ Remove bookmark") : L8(L"★ 收藏此页", L"★ Bookmark this");
     } else if (m_tab == DrawerTab::History) {
-        m_historyList.clear(); SaveHistory(); RebuildDrawerList();
+        m_historyStore.clear(); RefreshHistoryProjection(); SaveHistory(); RebuildDrawerList();
     } else {
         // 下载:下载当前页地址
         if (!m_currentUrl.empty() && m_currentUrl != L"about:home")
@@ -5575,6 +6148,8 @@ static Border^ MakeRow(Platform::String^ title, Platform::String^ sub, Color tit
     return b;
 }
 
+static std::wstring DownloadFilename(std::wstring name);
+
 void MainPage::RebuildDrawerList()
 {
     DrawerList->Children->Clear();
@@ -5595,14 +6170,64 @@ void MainPage::RebuildDrawerList()
     Platform::Agile<MainPage^> self(this);
     bool isDownloads = (m_tab == DrawerTab::Downloads);
     bool isFav = (m_tab == DrawerTab::Favorites);
+    bool isHistory = (m_tab == DrawerTab::History);
     for (size_t i = 0; i < list->size(); ++i) {
         const Entry& e = (*list)[i];
         Platform::String^ titleS = ref new String(e.title.empty() ? e.url.c_str() : e.title.c_str());
-        Platform::String^ subS = ref new String((isDownloads ? (e.extra + L"  ·  " + e.url) : e.url).c_str());
+        Platform::String^ subS = ref new String(((isDownloads || isHistory)
+            ? (e.extra + (e.extra.empty() ? L"" : L"  ·  ") + e.url) : e.url).c_str());
         auto row = MakeRow(titleS, subS, ColorHelper::FromArgb(255, 0xF4, 0xF7, 0xF8));
 
         if (isDownloads) {
-            DrawerList->Children->Append(row);
+            const auto directory = LocalStateDir();
+            const auto path = directory + L"\\Downloads\\" + e.title;
+            const DWORD attributes = directory.empty() || e.title != DownloadFilename(e.title)
+                ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
+            const DownloadState state = m_downloadStore.records()[i].state;
+            if (state == DownloadState::Failed) {
+                DrawerList->Children->Append(row);
+                const std::string id = m_downloadStore.records()[i].id;
+                auto retry = ref new Button();
+                retry->Content = L8(L"↻ 重试", L"↻ Retry");
+                retry->FontSize = 15;
+                retry->Background = ref new SolidColorBrush(Colors::Transparent);
+                retry->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0x4C, 0xAF, 0x50));
+                retry->Margin = Thickness(8, -6, 0, 8);
+                retry->Click += ref new RoutedEventHandler([self, id](Platform::Object^, RoutedEventArgs^) {
+                    MainPage^ s = self.Get(); if (!s) return;
+                    s->RetryDownload(id);
+                });
+                DrawerList->Children->Append(retry);
+                continue;
+            }
+            if (state != DownloadState::Completed || attributes == INVALID_FILE_ATTRIBUTES ||
+                (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                DrawerList->Children->Append(row);
+                continue;
+            }
+            auto open = ref new Button();
+            open->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
+            open->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
+            open->Padding = Thickness(0);
+            open->Background = ref new SolidColorBrush(Colors::Transparent);
+            open->Content = row;
+            open->Click += ref new RoutedEventHandler([self, path](Platform::Object^, RoutedEventArgs^) {
+                using namespace concurrency;
+                using namespace Windows::Storage;
+                try {
+                    auto context = task_continuation_context::use_current();
+                    create_task(StorageFile::GetFileFromPathAsync(ref new String(path.c_str())))
+                        .then([](StorageFile^ file) { return Windows::System::Launcher::LaunchFileAsync(file); }, context)
+                        .then([self](task<bool> result) {
+                            bool opened = false;
+                            try { opened = result.get(); } catch (...) {}
+                            MainPage^ page = self.Get();
+                            if (page && !opened)
+                                page->TitleText->Text = L8(L"无法打开下载文件", L"Could not open downloaded file");
+                        }, context);
+                } catch (...) {}
+            });
+            DrawerList->Children->Append(open);
             continue;
         }
         // 点击行 → 导航
@@ -5621,87 +6246,424 @@ void MainPage::RebuildDrawerList()
         });
         DrawerList->Children->Append(btn);
 
-        // 删除按钮(收藏/历史)
-        if (isFav) {
+        // Stable-ID deletion removes only this row, never another same-URL visit.
+        if (isFav || isHistory) {
+            const std::string historyId = isHistory ? m_historyStore.records()[i].id : std::string();
             auto del = ref new Button();
-            del->Content = L8(L"✕ 删除收藏", L"✕ Remove");
+            del->Content = isHistory ? L8(L"✕ 删除此记录", L"✕ Remove entry") : L8(L"✕ 删除收藏", L"✕ Remove");
             del->FontSize = 15;
             del->Background = ref new SolidColorBrush(Colors::Transparent);
             del->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0xD9, 0x30, 0x25));
             del->BorderThickness = Thickness(0);
             del->Margin = Thickness(8, -6, 0, 8);
-            del->Click += ref new RoutedEventHandler([self, u](Platform::Object^, RoutedEventArgs^) {
+            del->Click += ref new RoutedEventHandler([self, u, historyId, isHistory](Platform::Object^, RoutedEventArgs^) {
                 MainPage^ s = self.Get(); if (!s) return;
-                s->m_bookmarks.erase(std::remove_if(s->m_bookmarks.begin(), s->m_bookmarks.end(),
-                    [&](const Entry& en) { return en.url == u; }), s->m_bookmarks.end());
-                s->SaveBookmarks(); s->RebuildDrawerList();
+                if (isHistory) {
+                    s->m_historyStore.remove(historyId);
+                    s->RefreshHistoryProjection();
+                    s->SaveHistory();
+                } else {
+                    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    s->m_bookmarkStore.remove(WideToUtf8(u), now);
+                    s->RefreshBookmarkProjection();
+                    s->SaveBookmarks();
+                }
+                s->RebuildDrawerList();
             });
             DrawerList->Children->Append(del);
         }
     }
 }
 
-// ---- 下载 ----
-void MainPage::StartDownload(Platform::String^ url)
+// ---- Downloads and native PDF preview ----
+static std::wstring DownloadFilename(std::wstring name)
 {
-    std::wstring wurl = url->Data();
-    // 文件名:URL 最后一段(去 query),空则 index.html
-    std::wstring fn = wurl;
-    size_t q = fn.find(L'?'); if (q != std::wstring::npos) fn = fn.substr(0, q);
-    size_t sl = fn.find_last_of(L'/');
-    fn = (sl == std::wstring::npos) ? fn : fn.substr(sl + 1);
-    if (fn.empty() || fn.find(L'.') == std::wstring::npos) fn = L"index.html";
+    for (auto& ch : name) {
+        if (ch < L' ' || wcschr(L"<>:\"/\\|?*", ch))
+            ch = L'_';
+    }
+    if (name.size() > 120) {
+        const size_t dot = name.find_last_of(L'.');
+        const std::wstring extension = (dot != std::wstring::npos && name.size() - dot <= 16)
+            ? name.substr(dot) : std::wstring();
+        name.resize(120 - extension.size());
+        if (!name.empty() && name.back() >= 0xd800 && name.back() <= 0xdbff)
+            name.pop_back();
+        name += extension;
+    }
+    while (!name.empty() && (name.back() == L'.' || name.back() == L' '))
+        name.pop_back();
+    std::wstring stem = name.substr(0, name.find(L'.'));
+    while (!stem.empty() && stem.back() == L' ')
+        stem.pop_back();
+    for (auto& ch : stem)
+        ch = static_cast<wchar_t>(std::towupper(ch));
+    if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL"
+        || (stem.size() == 4 && (stem.compare(0, 3, L"COM") == 0 || stem.compare(0, 3, L"LPT") == 0)
+            && wcschr(L"123456789\u00b9\u00b2\u00b3", stem[3])))
+        name.insert(name.begin(), L'_');
+    return name.empty() ? L"download" : name;
+}
 
-    std::wstring dlDir = LocalStateDir() + L"\\Downloads";
-    CreateDirectoryW(dlDir.c_str(), nullptr);
-    // 文件名去重:同名文件已存在则追加 (1)(2)…,避免覆盖之前下载的文件。
-    std::wstring outPath = dlDir + L"\\" + fn;
-    if (GetFileAttributesW(outPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        std::wstring stem = fn, ext;
-        size_t dot = fn.find_last_of(L'.');
-        if (dot != std::wstring::npos) { stem = fn.substr(0, dot); ext = fn.substr(dot); }
-        for (int i = 1; i < 1000; ++i) {
-            std::wstring cand = stem + L"(" + std::to_wstring(i) + L")" + ext;
-            std::wstring candPath = dlDir + L"\\" + cand;
-            if (GetFileAttributesW(candPath.c_str()) == INVALID_FILE_ATTRIBUTES) { fn = cand; outPath = candPath; break; }
+void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggestedName, bool previewPdf,
+                             const std::string& retryId)
+{
+    const auto failed = L8(L"无法保存下载", L"Could not save download");
+    const auto showFailure = [&] {
+        if (previewPdf && m_pdfStatus) m_pdfStatus->Text = failed;
+        else TitleText->Text = failed;
+    };
+    if (!url) return;
+    if (!previewPdf && !m_downloadStoreLoaded) { showFailure(); return; }
+    std::wstring filename = suggestedName;
+    try {
+        auto uri = ref new Windows::Foundation::Uri(url);
+        if (uri->SchemeName != L"http" && uri->SchemeName != L"https") {
+            showFailure();
+            return;
         }
+        if (filename.empty()) {
+            std::wstring path = uri->Path->Data();
+            const size_t slash = path.find_last_of(L'/');
+            auto segment = ref new String(path.c_str() + (slash == std::wstring::npos ? 0 : slash + 1));
+            filename = Windows::Foundation::Uri::UnescapeComponent(segment)->Data();
+        }
+    } catch (...) {
+        showFailure();
+        return;
     }
 
-    TitleText->Text = ref new String(((g_lang == L"en" ? L"Downloading  " : L"下载中  ") + fn).c_str());
-    CoreDispatcher^ disp = this->Dispatcher;
-    Platform::Agile<MainPage^> self(this);
-    std::string u8url = ToUtf8(url);
-    std::string u8out = WideToUtf8(outPath);
-    std::wstring fnCopy = fn;
-    std::wstring urlCopy = wurl;
+    std::wstring directory;
+    if (previewPdf) {
+        filename = L"Apotheosis-preview.pdf";
+        directory = Windows::Storage::ApplicationData::Current->TemporaryFolder->Path->Data();
+    } else {
+        directory = LocalStateDir();
+        if (!directory.empty()) {
+            directory += L"\\Downloads";
+            if (!CreateDirectoryW(directory.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+                showFailure();
+                return;
+            }
+        }
+    }
+    if (directory.empty()) {
+        showFailure();
+        return;
+    }
+    filename = DownloadFilename(std::move(filename));
+    const size_t dot = filename.find_last_of(L'.');
+    const auto stem = filename.substr(0, dot);
+    const auto extension = dot == std::wstring::npos ? std::wstring() : filename.substr(dot);
+    const auto unavailable = [&](const std::wstring& path) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return true;
+        return std::any_of(m_activeDownloadPaths.begin(), m_activeDownloadPaths.end(),
+            [&](const std::wstring& active) { return _wcsicmp(active.c_str(), path.c_str()) == 0; });
+    };
+    std::wstring output;
+    for (unsigned i = 0; i < 1000; ++i) {
+        std::wstring candidate = filename;
+        if (i) {
+            const auto suffix = L"(" + std::to_wstring(i) + L")" + extension;
+            if (suffix.size() >= 120)
+                break;
+            auto trimmed = stem.substr(0, 120 - suffix.size());
+            if (!trimmed.empty() && trimmed.back() >= 0xd800 && trimmed.back() <= 0xdbff)
+                trimmed.pop_back();
+            candidate = trimmed + suffix;
+        }
+        const auto path = directory + L"\\" + candidate;
+        if (!unavailable(path) && !unavailable(path + L".part")) {
+            output = path;
+            filename = candidate;
+            break;
+        }
+    }
+    if (output.empty()) {
+        showFailure();
+        return;
+    }
 
-    // 下载放专用线程,不占用单引擎线程(否则慢下载会阻塞导航最多 120s)。WebCoreDownload 用独立
-    // curl_easy 句柄,不设 CURLOPT_SHARE、不碰 WebKit 主线程调度,与渲染并发安全;CA(g_caBytes)
-    // 已由引擎线程的 SetupRuntimeEnv 备好(用户触发下载时主页早已加载)。
-    std::thread([disp, self, u8url, u8out, fnCopy, urlCopy]() {
-        int code = WebCoreDownload(u8url.c_str(), u8out.c_str());
-        long long sz = 0;
-        try { std::ifstream f(u8out, std::ios::binary | std::ios::ate); if (f) sz = (long long)f.tellg(); } catch (...) {}
-        std::wstring status = (code >= 200 && code < 400)
-            ? (W8(L"已完成  ", L"Done  ") + std::to_wstring(sz / 1024) + L" KB")
-            : (W8(L"失败(", L"Failed (") + std::to_wstring(code) + L")");
-        auto st = std::make_shared<std::wstring>(status);
-        auto fnC = std::make_shared<std::wstring>(fnCopy);
-        auto urlC = std::make_shared<std::wstring>(urlCopy);
-        try {
-            disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, st, fnC, urlC]() {
-                    MainPage^ s = self.Get(); if (!s) return;
-                    Entry e; e.url = *urlC; e.title = *fnC; e.extra = *st;
-                    s->m_downloads.insert(s->m_downloads.begin(), e);
-                    if (s->m_downloads.size() > 100) s->m_downloads.resize(100);
-                    s->SaveDownloads();
-                    s->TitleText->Text = ref new String((*fnC + L"  " + *st).c_str());
-                    if (s->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && s->m_tab == DrawerTab::Downloads)
-                        s->RebuildDrawerList();
-                }));
-        } catch (...) {}
-    }).detach();
+    std::string downloadId = retryId;
+    if (!previewPdf) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto started = m_downloadStore.start(ToUtf8(url), WideToUtf8(filename), now, retryId);
+        if (started != DownloadStateMachine::StartResult::Started) {
+            TitleText->Text = L8(L"该下载已在进行中", L"Download already in progress");
+            return;
+        }
+        if (retryId.empty()) {
+            for (const auto& record : m_downloadStore.records())
+                if (record.state == DownloadState::Active && record.url == ToUtf8(url) &&
+                    record.filename == WideToUtf8(filename)) downloadId = record.id;
+        }
+        RefreshDownloadProjection();
+        SaveDownloads();
+        if (Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && m_tab == DrawerTab::Downloads)
+            RebuildDrawerList();
+    }
+    m_activeDownloadPaths.push_back(output);
+    m_activeDownloadPaths.push_back(output + L".part");
+    if (!previewPdf)
+        TitleText->Text = ref new String((W8(L"下载中  ", L"Downloading  ") + filename).c_str());
+    const auto generation = m_pdfGeneration;
+    const std::string transferUrl = ToUtf8(url);
+    CoreDispatcher^ dispatcher = this->Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+    try {
+        std::thread([dispatcher, self, transferUrl, output, filename, previewPdf, generation, downloadId]() {
+            const int code = WebCoreDownloadEx(transferUrl.c_str(), WideToUtf8(output).c_str(), previewPdf ? 0 : 1);
+            WIN32_FILE_ATTRIBUTE_DATA attributes {};
+            const bool ok = code >= 200 && code < 300
+                && GetFileAttributesExW(output.c_str(), GetFileExInfoStandard, &attributes);
+            const auto length = (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
+            try {
+                dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                    [self, output, filename, previewPdf, generation, ok, code, length, downloadId]() {
+                        MainPage^ page = self.Get();
+                        if (!page) return;
+                        const auto staging = output + L".part";
+                        auto& active = page->m_activeDownloadPaths;
+                        active.erase(std::remove_if(active.begin(), active.end(),
+                            [&](const std::wstring& path) { return path == output || path == staging; }), active.end());
+                        if (previewPdf) {
+                            if (generation != page->m_pdfGeneration || !page->m_pdfViewer) {
+                                if (ok) DeleteFileW(output.c_str());
+                            } else if (ok) {
+                                page->LoadPdfFile(output, generation);
+                            } else {
+                                page->m_pdfStatus->Text = L8(L"无法下载 PDF", L"Could not download PDF");
+                            }
+                            return;
+                        }
+                        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        if (ok) page->m_downloadStore.complete(downloadId, length, now);
+                        else page->m_downloadStore.fail(downloadId, code, now);
+                        page->RefreshDownloadProjection();
+                        page->SaveDownloads();
+                        const DownloadRecord* finished = page->m_downloadStore.find(downloadId);
+                        const std::wstring status = finished
+                            ? (finished->state == DownloadState::Completed
+                                ? W8(L"已完成  ", L"Done  ") + std::to_wstring(finished->bytes / 1024) + L" KB"
+                                : W8(L"失败 (", L"Failed (") + std::to_wstring(finished->errorCode) + L")")
+                            : L"";
+                        page->TitleText->Text = ref new String((filename + L"  " + status).c_str());
+                        if (page->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && page->m_tab == DrawerTab::Downloads)
+                            page->RebuildDrawerList();
+                    }));
+            } catch (...) {
+                if (previewPdf && ok) DeleteFileW(output.c_str());
+            }
+        }).detach();
+    } catch (...) {
+        m_activeDownloadPaths.pop_back();
+        m_activeDownloadPaths.pop_back();
+        if (!previewPdf) {
+            m_downloadStore.fail(downloadId, -3, std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+            RefreshDownloadProjection();
+            SaveDownloads();
+        }
+        showFailure();
+    }
+}
+
+void MainPage::RetryDownload(const std::string& id)
+{
+    const DownloadRecord* record = m_downloadStore.find(id);
+    if (!record || record->state != DownloadState::Failed) return;
+    StartDownload(ref new String(Utf8ToWide(record->url).c_str()), Utf8ToWide(record->filename), false, id);
+}
+
+void MainPage::ShowPdf(Platform::String^ url)
+{
+    ClosePdf();
+    EndGesture(GestureEnd::Navigate);
+    DismissKeyboardForOverlay();
+    StopLiveMode();
+    InvalidateUploadStaging();
+    m_sessionActive = false;
+    UpdateScrollFab();
+    WebEngine::instance().post([]() { try { WebCoreCloseSession(); } catch (...) {} });
+    const std::wstring finalUrl(url->Data());
+    if (m_interacting || !m_loading) {
+        if (m_currentUrl != finalUrl) {
+            if (m_navIndex >= 0 && m_navIndex + 1 < static_cast<int>(m_navStack.size()))
+                m_navStack.erase(m_navStack.begin() + m_navIndex + 1, m_navStack.end());
+            m_navStack.push_back(finalUrl);
+            m_navIndex = static_cast<int>(m_navStack.size()) - 1;
+        }
+    } else {
+        AdoptFinalUrl(finalUrl);
+    }
+    m_currentUrl = finalUrl;
+    m_currentTitle = L"PDF";
+    m_urlSyncing = true;
+    UrlBox->Text = url;
+    m_urlSyncing = false;
+    TitleText->Text = L"PDF";
+    UpdateLockIcon();
+    UpdateNavButtons();
+    AddHistory(m_currentUrl, m_currentTitle);
+
+    m_pdfViewer = ref new Grid();
+    m_pdfViewer->Background = ref new SolidColorBrush(Colors::White);
+    auto toolbarRow = ref new RowDefinition();
+    toolbarRow->Height = GridLength(0, GridUnitType::Auto);
+    m_pdfViewer->RowDefinitions->Append(toolbarRow);
+    auto pageRow = ref new RowDefinition();
+    pageRow->Height = GridLength(1, GridUnitType::Star);
+    m_pdfViewer->RowDefinitions->Append(pageRow);
+
+    auto toolbar = ref new StackPanel();
+    toolbar->Orientation = Orientation::Horizontal;
+    m_pdfPrevious = ref new Button();
+    m_pdfPrevious->Content = L8(L"上一页", L"Previous");
+    m_pdfPrevious->IsEnabled = false;
+    m_pdfNext = ref new Button();
+    m_pdfNext->Content = L8(L"下一页", L"Next");
+    m_pdfNext->IsEnabled = false;
+    m_pdfStatus = ref new TextBlock();
+    m_pdfStatus->Foreground = ref new SolidColorBrush(Colors::Black);
+    m_pdfStatus->VerticalAlignment = Windows::UI::Xaml::VerticalAlignment::Center;
+    m_pdfStatus->Text = L8(L"正在打开 PDF…", L"Opening PDF…");
+    toolbar->Children->Append(m_pdfPrevious);
+    toolbar->Children->Append(m_pdfNext);
+    toolbar->Children->Append(m_pdfStatus);
+    m_pdfViewer->Children->Append(toolbar);
+
+    m_pdfImage = ref new Image();
+    m_pdfImage->Stretch = Stretch::Uniform;
+    m_pdfImage->Width = (std::max)(1.0, ContentArea->ActualWidth);
+    m_pdfViewer->SizeChanged += ref new SizeChangedEventHandler([this](Platform::Object^, SizeChangedEventArgs^ args) {
+        if (m_pdfImage) m_pdfImage->Width = (std::max)(1.0, static_cast<double>(args->NewSize.Width));
+    });
+    m_pdfScroll = ref new ScrollViewer();
+    m_pdfScroll->ZoomMode = ZoomMode::Enabled;
+    m_pdfScroll->HorizontalScrollMode = ScrollMode::Auto;
+    m_pdfScroll->Content = m_pdfImage;
+    Grid::SetRow(m_pdfScroll, 1);
+    m_pdfViewer->Children->Append(m_pdfScroll);
+
+    m_pdfPrevious->Click += ref new RoutedEventHandler([this](Platform::Object^, RoutedEventArgs^) {
+        if (m_pdfIndex > 0) RenderPdfPage(m_pdfIndex - 1);
+    });
+    m_pdfNext->Click += ref new RoutedEventHandler([this](Platform::Object^, RoutedEventArgs^) {
+        RenderPdfPage(m_pdfIndex + 1);
+    });
+    ContentArea->Children->Append(m_pdfViewer);
+}
+
+void MainPage::ClosePdf()
+{
+    if (!m_pdfViewer) return;
+    ++m_pdfGeneration;
+    unsigned index = 0;
+    if (ContentArea->Children->IndexOf(m_pdfViewer, &index))
+        ContentArea->Children->RemoveAt(index);
+    m_pdfViewer = nullptr;
+    m_pdfScroll = nullptr;
+    m_pdfImage = nullptr;
+    m_pdfStatus = nullptr;
+    m_pdfPrevious = nullptr;
+    m_pdfNext = nullptr;
+    m_pdfDocument = nullptr;
+    m_pdfIndex = 0;
+    if (!m_pdfPath.empty()) {
+        DeleteFileW(m_pdfPath.c_str());
+        m_pdfPath.clear();
+    }
+}
+
+void MainPage::LoadPdfFile(const std::wstring& path, unsigned long long generation)
+{
+    m_pdfPath = path;
+    using namespace concurrency;
+    using namespace Windows::Storage;
+    using namespace Windows::Data::Pdf;
+    Platform::Agile<MainPage^> self(this);
+    try {
+        auto context = task_continuation_context::use_current();
+        create_task(StorageFile::GetFileFromPathAsync(ref new String(path.c_str())))
+            .then([](StorageFile^ file) { return PdfDocument::LoadFromFileAsync(file); }, context)
+            .then([self, generation](task<PdfDocument^> result) {
+                MainPage^ page = self.Get();
+                if (!page || generation != page->m_pdfGeneration) return;
+                try {
+                    page->m_pdfDocument = result.get();
+                    if (page->m_pdfDocument && page->m_pdfDocument->PageCount)
+                        page->RenderPdfPage(0);
+                    else
+                        page->m_pdfStatus->Text = L8(L"PDF 没有可显示的页面", L"No pages to display");
+                } catch (...) {
+                    page->m_pdfStatus->Text = L8(L"无法打开 PDF", L"Could not open PDF");
+                }
+            }, context);
+    } catch (...) {
+        m_pdfStatus->Text = L8(L"无法打开 PDF", L"Could not open PDF");
+    }
+}
+
+void MainPage::RenderPdfPage(unsigned index)
+{
+    if (!m_pdfDocument || index >= m_pdfDocument->PageCount) return;
+    using namespace concurrency;
+    using namespace Windows::Data::Pdf;
+    using namespace Windows::Storage::Streams;
+    m_pdfIndex = index;
+    m_pdfPrevious->IsEnabled = false;
+    m_pdfNext->IsEnabled = false;
+    m_pdfStatus->Text = L8(L"正在渲染…", L"Rendering…");
+    const auto generation = m_pdfGeneration;
+    Platform::Agile<MainPage^> self(this);
+    const auto finished = [self, generation, index](bool ok, BitmapImage^ bitmap) {
+        MainPage^ page = self.Get();
+        if (!page || generation != page->m_pdfGeneration) return;
+        const unsigned total = page->m_pdfDocument->PageCount;
+        if (ok) {
+            page->m_pdfImage->Source = bitmap;
+            page->m_pdfScroll->ChangeView(0.0, 0.0, 1.0f);
+            page->m_pdfStatus->Text = ref new String((std::to_wstring(index + 1) + L" / " + std::to_wstring(total)).c_str());
+        } else {
+            page->m_pdfStatus->Text = L8(L"无法显示该页", L"Could not render page");
+        }
+        page->m_pdfPrevious->IsEnabled = index > 0;
+        page->m_pdfNext->IsEnabled = index + 1 < total;
+    };
+    try {
+        auto pdfPage = m_pdfDocument->GetPage(index);
+        auto options = ref new PdfPageRenderOptions();
+        const auto size = pdfPage->Size;
+        const double fitHeight = size.Height > 0 ? 2048.0 * size.Width / size.Height : 0;
+        if (fitHeight < 1) {
+            finished(false, nullptr);
+            return;
+        }
+        options->DestinationWidth = static_cast<unsigned>((std::max)(1.0, (std::min)(fitHeight, static_cast<double>((std::min)(1440, kW)))));
+        auto stream = ref new InMemoryRandomAccessStream();
+        auto bitmap = ref new BitmapImage();
+        auto context = task_continuation_context::use_current();
+        create_task(pdfPage->RenderToStreamAsync(stream, options))
+            .then([pdfPage, stream, bitmap](task<void> result) {
+                result.get();
+                stream->Seek(0);
+                return bitmap->SetSourceAsync(stream);
+            }, context)
+            .then([bitmap, finished](task<void> result) {
+                try {
+                    result.get();
+                    finished(true, bitmap);
+                } catch (...) {
+                    finished(false, nullptr);
+                }
+            }, context);
+    } catch (...) {
+        finished(false, nullptr);
+    }
 }
 
 // ============================================================================
@@ -5720,8 +6682,15 @@ void MainPage::Reload()
 // 上下文键:加载中=停止;有未提交输入=Go;否则=刷新当前页。
 void MainPage::OnUrlAction(Platform::Object^, RoutedEventArgs^)
 {
+    std::wstring boxText = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : L"";
+    bool pendingEdit = (m_currentUrl == L"about:home") ? !boxText.empty() : (boxText != m_currentUrl);
+    if (pendingEdit && (!m_loading || m_urlFocused)) {
+        CommitUrlNavigation(UrlBox->Text);
+        return;
+    }
     if (m_loading) {
-        // 停止:作废在途回调(opSeq++),停看门狗,排队关会话取消网络(单引擎线程串行,加载 job 跑完后才执行)。
+        SignalNavigationCancellation();
+        CancelPendingFirstNav();
         ++m_opSeq;
         m_interacting = false;
         if (m_loadWatchdog) m_loadWatchdog->Stop();
@@ -5729,42 +6698,46 @@ void MainPage::OnUrlAction(Platform::Object^, RoutedEventArgs^)
         m_sessionActive = false;
         ScrollFab->Visibility = Windows::UI::Xaml::Visibility::Collapsed;
         SetLoading(false);
+        HideTabSnapshot();
+        m_pageLinks.clear();
         TitleText->Text = L8(L"已停止", L"Stopped");
         return;
     }
-    std::wstring boxText = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : L"";
-    bool pendingEdit = (m_currentUrl == L"about:home") ? !boxText.empty() : (boxText != m_currentUrl);
     HideSuggestions();
-    // Apotheosis (suggestion tap, 2026-09-10): the "→" glyph commits typed text, so it takes the
-    //   same path as Enter (keyboard away, focus off the field) instead of only navigating.
-    if (pendingEdit) CommitUrlNavigation(UrlBox->Text);
-    else Reload();
+    Reload();
 }
 
 void MainPage::UpdateUrlActionGlyph()
 {
     if (!UrlActionBtn || !UrlActionGlyph) return;
-    if (m_loading) { UrlActionGlyph->Text = ref new String(L"\x2715"); return; }   // ✕ 停止
     std::wstring boxText = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : L"";
     bool pendingEdit = (m_currentUrl == L"about:home") ? !boxText.empty() : (boxText != m_currentUrl);
-    UrlActionGlyph->Text = ref new String(pendingEdit ? L"\x2192" : L"\x21BB");     // → Go / ⟳ 刷新
+    UrlActionGlyph->Text = ref new String(pendingEdit && (!m_loading || m_urlFocused)
+        ? L"\x2192" : m_loading ? L"\x2715" : L"\x21BB");
 }
 
 // Segoe MDL2 Assets:Lock=E72E,Warning=E7BA。本地/主页留空。
 void MainPage::UpdateLockIcon()
 {
     if (!LockIcon) return;
-    const std::wstring& u = m_currentUrl;
-    if (u.empty() || u == L"about:home" || u.rfind(L"about:", 0) == 0) {
-        LockIcon->Text = ref new String(L"");
-    } else if (u.rfind(L"https://", 0) == 0) {
+    switch (NavigationSecurity::Classify(m_currentUrl, m_loading, m_lastLoadOk)) {
+    case NavigationSecurity::State::Secure:
         LockIcon->Text = ref new String(L"\xE72E");
         LockIcon->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0x5C, 0xB8, 0x5C));
-    } else if (u.rfind(L"http://", 0) == 0) {
+        break;
+    case NavigationSecurity::State::Insecure:
+    case NavigationSecurity::State::Failed:
         LockIcon->Text = ref new String(L"\xE7BA");
         LockIcon->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0xE0, 0xA0, 0x30));
-    } else {
+        break;
+    case NavigationSecurity::State::Pending:
+        LockIcon->Text = ref new String(L"\xE7BA");
+        LockIcon->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0xE0, 0xA0, 0x30));
+        break;
+    case NavigationSecurity::State::Neutral:
+    default:
         LockIcon->Text = ref new String(L"");
+        break;
     }
 }
 
@@ -5813,6 +6786,87 @@ void MainPage::OnUrlClear(Platform::Object^, RoutedEventArgs^)
     if (!UrlBox) return;
     UrlBox->Text = ref new String(L"");
     UrlBox->Focus(Windows::UI::Xaml::FocusState::Programmatic);   // 保持编辑态 + 软键盘
+}
+
+// Apotheosis (P1.3): the address field owns clipboard commands, separately from the
+// page selection menu. Holding and right-click share one native Flyout; using the
+// existing commit path keeps paste-and-go identical to Enter and the Go button.
+void MainPage::OnUrlHolding(Platform::Object^, Windows::UI::Xaml::Input::HoldingRoutedEventArgs^ e)
+{
+    if (e->HoldingState != Windows::UI::Input::HoldingState::Started) return;
+    e->Handled = true;
+    ShowUrlContextMenu();
+}
+
+void MainPage::OnUrlRightTapped(Platform::Object^, Windows::UI::Xaml::Input::RightTappedRoutedEventArgs^ e)
+{
+    e->Handled = true;
+    ShowUrlContextMenu();
+}
+
+void MainPage::ShowUrlContextMenu()
+{
+    if (!UrlBox) return;
+    if (m_urlContextFlyout && m_urlContextFlyout->IsOpen) return;
+    m_urlContextUrl = UrlBox->Text ? std::wstring(UrlBox->Text->Data()) : std::wstring();
+    HideSuggestions();
+
+    auto rows = ref new StackPanel();
+    rows->MinWidth = 200;
+    auto paste = ref new Button();
+    paste->Content = L8(L"粘贴并前往", L"Paste and go");
+    paste->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Left;
+    paste->Padding = Thickness(14, 10, 14, 10);
+    paste->MinHeight = 40;
+    paste->Click += ref new RoutedEventHandler(this, &MainPage::OnUrlPasteAndGo);
+    rows->Children->Append(paste);
+
+    auto copy = ref new Button();
+    copy->Content = L8(L"复制网址", L"Copy URL");
+    copy->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Left;
+    copy->Padding = Thickness(14, 10, 14, 10);
+    copy->MinHeight = 40;
+    copy->IsEnabled = !m_urlContextUrl.empty();
+    copy->Click += ref new RoutedEventHandler(this, &MainPage::OnUrlCopy);
+    rows->Children->Append(copy);
+
+    auto flyout = ref new Flyout();
+    flyout->Content = rows;
+    flyout->Placement = Windows::UI::Xaml::Controls::Primitives::FlyoutPlacementMode::Top;
+    m_urlContextFlyout = flyout;
+    m_urlContextFlyout->ShowAt(UrlBox);
+}
+
+void MainPage::OnUrlPasteAndGo(Platform::Object^, RoutedEventArgs^)
+{
+    if (m_urlContextFlyout) m_urlContextFlyout->Hide();
+    Platform::String^ clipboardText = nullptr;
+    try {
+        clipboardText = Windows::ApplicationModel::DataTransfer::Clipboard::GetContent()->GetTextAsync()->GetResults();
+    } catch (...) {}
+    const std::wstring trimmed = AddressContextActions::TrimClipboardAddress(
+        clipboardText ? std::wstring(clipboardText->Data()) : std::wstring());
+    if (trimmed.empty()) {
+        TitleText->Text = L8(L"剪贴板为空", L"Clipboard is empty");
+        RevealTitleRow();
+        return;
+    }
+    CommitUrlNavigation(ref new String(trimmed.c_str()));
+}
+
+void MainPage::OnUrlCopy(Platform::Object^, RoutedEventArgs^)
+{
+    if (m_urlContextFlyout) m_urlContextFlyout->Hide();
+    if (m_urlContextUrl.empty()) return;
+    try {
+        auto data = ref new Windows::ApplicationModel::DataTransfer::DataPackage();
+        data->SetText(ref new String(m_urlContextUrl.c_str()));
+        Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(data);
+        TitleText->Text = L8(L"已复制网址", L"URL copied");
+    } catch (...) {
+        TitleText->Text = L8(L"无法复制网址", L"Could not copy URL");
+    }
+    RevealTitleRow();
 }
 
 void MainPage::OnUrlGotFocus(Platform::Object^, RoutedEventArgs^)
@@ -6287,11 +7341,13 @@ void MainPage::CancelPendingLinkMenu(const char* why)
 void MainPage::OpenUrlInBackgroundTab(const std::wstring& url)
 {
     if (url.empty()) return;
-    Tab t;
+    SaveActiveTab();
+    Tab t; t.id = m_nextTabId++;
     t.currentUrl = url;
     t.navStack.push_back(url);   // 新标签的历史起点:该标签内后退无处可去
     t.navIndex = 0;
     m_tabs.push_back(t);
+    SaveTabs();
     UpdateTabCount();
     WriteStage((std::string("ctx action=newtab tabs=") + std::to_string(m_tabs.size())
         + " len=" + std::to_string(url.size())).c_str());
@@ -6345,6 +7401,31 @@ void MainPage::ShowContextMenu(bool isLink)
     // Row visibility first: the card measures itself (ShowLinkMenu does the Measure), so a row
     // that is Collapsed when the card is sized does not make a phantom gap.
     const bool hasLink = isLink && !m_ctxUrl.empty();
+    if (!m_extendSelectionButton && CtxSelectAllBtn) {
+        auto rows = dynamic_cast<StackPanel^>(CtxSelectAllBtn->Parent);
+        if (rows) {
+            auto extend = ref new Button();
+            extend->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
+            extend->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Left;
+            extend->Background = ref new SolidColorBrush(Colors::Transparent);
+            extend->Foreground = ref new SolidColorBrush(Colors::White);
+            extend->Padding = Thickness(14, 13, 14, 13);
+            extend->BorderThickness = Thickness(0);
+            extend->Click += ref new RoutedEventHandler([this](Platform::Object^, RoutedEventArgs^) {
+                HideLinkMenu("extend-selection");
+                m_selectingEndpoint = true;
+                TitleText->Text = L8(L"点按要选到的位置", L"Tap the end of the selection");
+            });
+            unsigned index = 0;
+            if (rows->Children->IndexOf(CtxSelectAllBtn, &index))
+                rows->Children->InsertAt(index, extend);
+            m_extendSelectionButton = extend;
+        }
+    }
+    if (m_extendSelectionButton) {
+        m_extendSelectionButton->Visibility = hasLink ? Windows::UI::Xaml::Visibility::Collapsed : Windows::UI::Xaml::Visibility::Visible;
+        m_extendSelectionButton->Content = L8(L"扩展选区", L"Extend selection");
+    }
     if (LinkMenuOpenBtn)  LinkMenuOpenBtn->Visibility  = hasLink ? Windows::UI::Xaml::Visibility::Visible : Windows::UI::Xaml::Visibility::Collapsed;
     if (CtxCopyLinkBtn)   CtxCopyLinkBtn->Visibility   = hasLink ? Windows::UI::Xaml::Visibility::Visible : Windows::UI::Xaml::Visibility::Collapsed;
     if (CtxCopyBtn)       CtxCopyBtn->Visibility       = Windows::UI::Xaml::Visibility::Visible;
@@ -6619,12 +7700,45 @@ void MainPage::OnCtxCopyLink(Platform::Object^, RoutedEventArgs^)
 void MainPage::OnCtxCopy(Platform::Object^, RoutedEventArgs^)
 {
     HideLinkMenu("copy");
-    // Engine writes the selection into its clipboard buffer; the second post reads it back out
-    // into UWP's DataPackage. Two posts rather than one so the second can see what the first
-    // produced (the ABI is serialized on the engine thread, so the order is guaranteed).
-    WebEngine::instance().post([]() { try { WebCoreCopySelection(); } catch (...) {} });
-    ClipboardPushToSystem();
-    TitleText->Text = L8(L"已复制", L"Copied");
+    CoreDispatcher^ disp = this->Dispatcher;
+    WebEngine::instance().post([disp]() {
+        try {
+            WebCoreCopySelection();
+            DispatchClipboardWrite(disp);
+        } catch (...) {}
+    });
+}
+
+void MainPage::ExtendPageSelection(int x, int y)
+{
+    m_selectingEndpoint = false;
+    CoreDispatcher^ dispatcher = this->Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+    const auto operation = m_opSeq;
+    const bool present = m_gpuPresent;
+    WebEngine::instance().post([dispatcher, self, x, y, operation, present]() {
+        auto rgba = AcquireEngineBufferForFrame(present);
+        const int rc = WebCoreExtendSelectionAt(x, y, rgba->data());
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
+        int width = 0, height = 0;
+        EngineFrameSize(width, height);
+        try {
+            dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                [self, operation, rc, paintPath, rgba, width, height]() {
+                    MainPage^ page = self.Get();
+                    if (!page || page->m_opSeq != operation) return;
+                    if (rc != 0) {
+                        page->TitleText->Text = L8(L"请点按可选的正文", L"Tap selectable text");
+                        page->m_selectingEndpoint = true;
+                        return;
+                    }
+                    page->ApplyPaintPath(paintPath);
+                    page->PresentSoftwareFrame(rgba, width, height);
+                    page->TitleText->Text = ref new String(page->m_currentTitle.c_str());
+                    page->ShowContextMenu(false);
+                }));
+        } catch (...) {}
+    });
 }
 
 void MainPage::OnCtxSelectAll(Platform::Object^, RoutedEventArgs^)
@@ -6769,34 +7883,6 @@ void MainPage::OnSelectPopupSelectionChanged(Platform::Object^, Windows::UI::Xam
     AnswerSelectPopup(index);
 }
 
-// Engine buffer -> UWP DataPackage. Runs on the engine thread up to the read; the DataPackage
-// write itself is marshalled to the UI thread (Clipboard::SetContent is UI-thread-only), and
-// because the hop is async the engine is never asked to wait for it.
-void MainPage::ClipboardPushToSystem()
-{
-    WebEngine::instance().post([]() {
-        // The ABI is a fixed-capacity copy (there is no length query by design: the caller on a
-        // phone browser is a long-press "copy", not a megabyte of text). 8 KB of UTF-8 covers a
-        // selected article paragraph; a longer selection returns kErrBadArgs and is truncated
-        // here rather than silently dropped, so the user still gets something useful.
-        std::string text;
-        try {
-            char buf[8192];
-            const int n = WebCoreClipboardGetText(buf, sizeof(buf));
-            if (n > 0)
-                text.assign(buf, static_cast<size_t>(n));
-            else if (n == static_cast<int>(-1))
-                return;   // empty buffer, nothing to push
-        } catch (...) {}
-        if (text.empty())
-            return;
-        auto w = ref new String(std::wstring(text.begin(), text.end()).c_str());
-        auto dp = ref new Windows::ApplicationModel::DataTransfer::DataPackage();
-        dp->SetText(w);
-        Windows::ApplicationModel::DataTransfer::Clipboard::SetContent(dp);
-    });
-}
-
 // UWP DataPackage -> engine buffer. The read is a UI-thread async hop, then one post back onto
 // the engine thread with the text. GetView() is itself async, so this chain is: UI read ->
 // post WebCoreClipboardSetText -> (caller) post WebCorePaste.
@@ -6815,7 +7901,7 @@ void MainPage::ClipboardPullFromSystem()
             return;
         std::wstring w(value->Data());
         WebEngine::instance().post([w]() {
-            try { WebCoreClipboardSetText(std::string(w.begin(), w.end()).c_str()); } catch (...) {}
+            try { WebCoreClipboardSetText(WideToUtf8(w).c_str()); } catch (...) {}
             try { WebCorePaste(); } catch (...) {}
         });
     });
@@ -6846,15 +7932,17 @@ void MainPage::OnAction(Platform::Object^ sender, RoutedEventArgs^)
 void MainPage::ToggleBookmark()
 {
     if (m_currentUrl.empty() || m_currentUrl == L"about:home") return;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     if (IsBookmarked(m_currentUrl)) {
-        m_bookmarks.erase(std::remove_if(m_bookmarks.begin(), m_bookmarks.end(),
-            [&](const Entry& e) { return e.url == m_currentUrl; }), m_bookmarks.end());
+        m_bookmarkStore.remove(WideToUtf8(m_currentUrl), now);
         TitleText->Text = L8(L"已取消收藏", L"Bookmark removed");
     } else {
-        Entry e; e.url = m_currentUrl; e.title = m_currentTitle.empty() ? m_currentUrl : m_currentTitle;
-        m_bookmarks.insert(m_bookmarks.begin(), e);
+        m_bookmarkStore.upsert(WideToUtf8(m_currentUrl),
+            WideToUtf8(m_currentTitle.empty() ? m_currentUrl : m_currentTitle), now);
         TitleText->Text = L8(L"已收藏", L"Bookmarked");
     }
+    RefreshBookmarkProjection();
     SaveBookmarks();
     if (Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && m_tab == DrawerTab::Favorites)
         RebuildDrawerList();
@@ -6879,10 +7967,17 @@ void MainPage::DoCopyLink()
 
 void MainPage::DoToggleUA()
 {
-    m_uaMobile = !m_uaMobile;
-    if (UaBtn) UaBtn->Content = L8(m_uaMobile ? L"\U0001F4F1 手机UA" : L"\U0001F5A5 桌面UA", m_uaMobile ? L"\U0001F4F1 Mobile UA" : L"\U0001F5A5 Desktop UA");
-    int mobile = m_uaMobile ? 1 : 0;
-    WebEngine::instance().post([mobile]() { try { WebCoreSetUserAgentMobile(mobile); } catch (...) {} });
+    UserAgentPolicy::State state;
+    state.mobile = m_uaMobile;
+    state.custom = WideToUtf8(m_uaCustom);
+    state = UserAgentPolicy::Toggle(state);
+    m_uaMobile = state.mobile;
+    m_uaCustom = Utf8ToWide(state.custom);
+    m_setUaDesktop = !m_uaMobile;
+    if (SetUaSwitch) SetUaSwitch->IsOn = m_setUaDesktop;
+    if (SetUaCustomBox) SetUaCustomBox->Text = ref new String(L"");
+    ApplyUserAgentSetting();
+    SaveSettings();
     if (!m_currentUrl.empty() && m_currentUrl != L"about:home")
         NavigateTo(ref new String(m_currentUrl.c_str()), false);   // 重载使新 UA 生效
 }
@@ -6891,18 +7986,28 @@ void MainPage::DoToggleUA()
 // 增量3:设置页(搜索引擎/主页/默认UA/缩放/标签模式)+ 清除数据 + 调试导出
 // ============================================================================
 
+void MainPage::ApplyUserAgentSetting()
+{
+    int mobile = m_uaMobile ? 1 : 0;
+    std::string ua = WideToUtf8(m_uaCustom);
+    WebEngine::instance().post([mobile, ua]() {
+        try { WebCoreSetUserAgentMobile(mobile); } catch (...) {}
+        try { WebCoreSetUserAgentString(ua.empty() ? nullptr : ua.c_str()); } catch (...) {}
+    });
+    if (UaBtn) {
+        bool en = (g_lang == L"en");
+        UaBtn->Content = ref new String(m_uaMobile ? (en ? L"\U0001F4F1 Mobile UA" : L"\U0001F4F1 手机UA")
+                                                   : (en ? L"\U0001F5A5 Desktop UA" : L"\U0001F5A5 桌面UA"));
+    }
+}
+
 void MainPage::ApplySettings()
 {
     g_searchPrefix = SearchPrefixFor(m_setSearch);
     if (m_defaultZoom < 50) m_defaultZoom = 50;
     if (m_defaultZoom > 200) m_defaultZoom = 200;
     m_uaMobile = !m_setUaDesktop;
-    int mobile = m_uaMobile ? 1 : 0;
-    std::string ua = WideToUtf8(m_uaCustom);
-    WebEngine::instance().post([mobile, ua]() {
-        try { WebCoreSetUserAgentMobile(mobile); } catch (...) {}
-        try { WebCoreSetUserAgentString(ua.empty() ? nullptr : ua.c_str()); } catch (...) {}   // 自定义 UA(空=清除回退开关)
-    });
+    ApplyUserAgentSetting();
     UpdateScrollFab();
     ApplyPrefetchSetting();
     ApplyJitSetting();
@@ -6912,11 +8017,6 @@ void MainPage::ApplySettings()
     ApplyEventPresentSetting();              // Apotheosis: registers the engine present wake-up
     ApplyHideNavBarSetting();                // Apotheosis: DISPLAY toggle, UI thread only
     ApplyHideStatusBarSetting();             // Apotheosis: DISPLAY toggle, UI thread only
-    if (UaBtn) {
-        bool en = (g_lang == L"en");
-        UaBtn->Content = ref new String(m_uaMobile ? (en ? L"\U0001F4F1 Mobile UA" : L"\U0001F4F1 手机UA")
-                                                   : (en ? L"\U0001F5A5 Desktop UA" : L"\U0001F5A5 桌面UA"));
-    }
 }
 
 void MainPage::LoadSettings()
@@ -7056,7 +8156,12 @@ void MainPage::HideSettings()
         if (h.empty() || h == L"about:home") g_homeUrl = L"about:home";
         else { if (h.rfind(L"http", 0) != 0 && h.rfind(L"about:", 0) != 0) h = L"https://" + h; g_homeUrl = h; }
     }
+    const bool uaModeChanged = SetUaSwitch && m_setUaDesktop != SetUaSwitch->IsOn;
     if (SetUaSwitch) m_setUaDesktop = SetUaSwitch->IsOn;
+    if (uaModeChanged) {
+        m_uaCustom.clear();
+        if (SetUaCustomBox) SetUaCustomBox->Text = ref new String(L"");
+    }
     if (SetZoomSlider) m_defaultZoom = (int)(SetZoomSlider->Value + 0.5);
     if (SetGpuSwitch && SetGpuSwitch->IsEnabled) m_gpuDefault = SetGpuSwitch->IsOn;
     if (SetJitModeCombo && SetJitModeCombo->SelectedIndex >= 0) m_jitMode = SetJitModeCombo->SelectedIndex;
@@ -7233,9 +8338,14 @@ void MainPage::OnSettingsBtn(Platform::Object^ sender, RoutedEventArgs^)
     std::wstring t;
     auto b = dynamic_cast<Button^>(sender);
     if (b) { auto tag = dynamic_cast<Platform::String^>(b->Tag); if (tag) t = std::wstring(tag->Data()); }
-    if (t == L"clearhist") { m_historyList.clear(); SaveHistory(); TitleText->Text = L8(L"历史记录已清除", L"History cleared"); }
-    else if (t == L"clearfav") { m_bookmarks.clear(); SaveBookmarks(); TitleText->Text = L8(L"收藏已清除", L"Bookmarks cleared"); }
-    else if (t == L"cleardl") { m_downloads.clear(); SaveDownloads(); TitleText->Text = L8(L"下载记录已清除", L"Downloads cleared"); }
+    if (t == L"clearhist") { m_historyStore.clear(); RefreshHistoryProjection(); SaveHistory(); TitleText->Text = L8(L"历史记录已清除", L"History cleared"); }
+    else if (t == L"clearfav") {
+        m_bookmarkStore.clear(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        RefreshBookmarkProjection();
+        SaveBookmarks(); TitleText->Text = L8(L"收藏已清除", L"Bookmarks cleared");
+    }
+    else if (t == L"cleardl") { m_downloadStore.clear(); RefreshDownloadProjection(); SaveDownloads(); TitleText->Text = L8(L"下载记录已清除", L"Downloads cleared"); }
     else if (t == L"clearcookies") {
         WebEngine::instance().post([]() { try { WebCoreClearCookies(); } catch (...) {} });   // 引擎线程串行,不与加载互踩
         TitleText->Text = L8(L"Cookie 已清除", L"Cookies cleared");
@@ -7249,18 +8359,6 @@ void MainPage::OnSettingsBtn(Platform::Object^ sender, RoutedEventArgs^)
 // 后台线程(独立 curl,WebCoreDownload 不碰引擎 Page 状态,可离引擎线程跑)拉 GitHub Releases API,
 // 比对当前 appx 版本(Package.Current)。有新版弹对话框→可直接在本浏览器里打开发布页下载 appx 手动装。
 // manual=true:用户在设置里点的,无更新/失败也提示;false:启动静默自检,仅有新版才提示。
-static bool ParseDottedVersion(const std::string& s, int out[4])
-{
-    out[0] = out[1] = out[2] = out[3] = 0;
-    int idx = 0; long cur = 0; bool any = false;
-    for (size_t i = 0; i <= s.size() && idx < 4; ++i) {
-        if (i < s.size() && s[i] >= '0' && s[i] <= '9') { cur = cur * 10 + (s[i] - '0'); any = true; }
-        else if (i == s.size() || s[i] == '.') { out[idx++] = (int)cur; cur = 0; if (i == s.size()) break; }
-        else break;   // 非数字非点(如 tag 后缀)→ 停
-    }
-    return any;
-}
-
 void MainPage::CheckForUpdate(bool manual)
 {
     if (m_updateChecking) return;
@@ -7279,33 +8377,27 @@ void MainPage::CheckForUpdate(bool manual)
         int rc = -1;
         std::string body;
         if (!jsonPath.empty()) {
-            try { rc = WebCoreDownload(
-                "https://api.github.com/repos/Jimmyxiao2009/Project-Apotheosis/releases/latest",
-                jsonPath.c_str()); } catch (...) {}
+            try { rc = WebCoreDownload(UpdatePolicy::LatestReleasesUrl, jsonPath.c_str()); } catch (...) {}
             if (rc == 200) {
-                std::ifstream f(jsonPath, std::ios::binary);
-                if (f) { std::stringstream ss; ss << f.rdbuf(); body = ss.str(); }
+                std::ifstream f(jsonPath, std::ios::binary | std::ios::ate);
+                if (f) {
+                    const std::streamsize size = f.tellg();
+                    if (size > 0 && size <= 1024 * 1024) {
+                        body.resize(static_cast<size_t>(size));
+                        f.seekg(0);
+                        f.read(&body[0], size);
+                        if (!f) body.clear();
+                    }
+                }
             }
         }
-        // 极简 JSON 取值(取 key 后第一个带引号字符串)
-        auto pick = [&](const char* key) -> std::string {
-            std::string pat = std::string("\"") + key + "\"";
-            size_t p = body.find(pat); if (p == std::string::npos) return {};
-            p = body.find(':', p + pat.size()); if (p == std::string::npos) return {};
-            size_t a = body.find('"', p); if (a == std::string::npos) return {};
-            size_t b = body.find('"', a + 1); if (b == std::string::npos) return {};
-            return body.substr(a + 1, b - a - 1);
-        };
-        std::string tag = pick("tag_name");      // 形如 v0.1.8.4
-        std::string page = pick("html_url");     // 发布页(release 对象第一个 html_url)
-        bool ok = (rc == 200 && !tag.empty());
-        bool newer = false;
-        std::string verStr = tag;
-        if (!verStr.empty() && (verStr[0] == 'v' || verStr[0] == 'V')) verStr = verStr.substr(1);
-        if (ok) {
-            int rel[4]; ParseDottedVersion(verStr, rel);
-            for (int i = 0; i < 4; ++i) { if (rel[i] != cur[i]) { newer = rel[i] > cur[i]; break; } }
-        }
+        UpdatePolicy::LatestRelease latest;
+        const bool ok = rc == 200 && UpdatePolicy::ParseLatestRelease(body, latest);
+        UpdatePolicy::Version current;
+        for (unsigned int i = 0; i < 4; ++i) current.parts[i] = cur[i];
+        const bool newer = ok && UpdatePolicy::IsNewer(latest.version, current);
+        const std::string tag = latest.tag;
+        const std::string page = latest.htmlUrl;
         std::wstring tagW = Utf8ToWide(tag), pageW = Utf8ToWide(page);
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
@@ -7317,7 +8409,7 @@ void MainPage::CheckForUpdate(bool manual)
                     // 有新版:提示 + 可直接在本浏览器打开发布页下载
                     s->TitleText->Text = ref new String(((g_lang == L"en" ? L"New version " : L"发现新版本 ") + tagW).c_str());
                     std::wstring target = pageW.empty()
-                        ? std::wstring(L"https://github.com/Jimmyxiao2009/Project-Apotheosis/releases/latest")
+                        ? Utf8ToWide(UpdatePolicy::ReleasesPageUrl)
                         : pageW;
                     try {
                         auto dlg = ref new Windows::UI::Popups::MessageDialog(
@@ -7407,6 +8499,17 @@ void MainPage::OnEngineUIRequest(int kind, unsigned long long id, const std::str
         ShowDateTimeChooser(id, payload);   // Apotheosis (0.2.5.16): <input type=date/time>
     else if (kind == 8)
         OpenUrlInNewTab(payload);
+    else if (kind == 9 || kind == 10) {
+        const auto separator = payload.find('\n');
+        if (separator == std::string::npos) return;
+        const auto url = Utf8ToWide(payload.substr(0, separator));
+        if (url.empty()) return;
+        const auto name = Utf8ToWide(payload.substr(separator + 1));
+        auto winUrl = ref new String(url.c_str());
+        if (kind == 10)
+            ShowPdf(winUrl);
+        StartDownload(winUrl, name, kind == 10);
+    }
 }
 
 // window.open() / <a target="_blank">(引擎侧 UI 请求 kind 8)。0.2.0 起不再被无声丢弃。
@@ -7421,21 +8524,16 @@ void MainPage::OpenUrlInNewTab(const std::string& url)
 {
     if (url.empty())
         return;
-    // 浮层开着时先收掉,否则新标签加载完用户看到的还是旧浮层。
-    HideActionMenu();
-    HideSuggestions();
     HideTabSwitcher();
 
     std::wstring wide = Utf8ToWide(url);
+    EndGesture(GestureEnd::TabSwitch);
     SaveActiveTab();
-    Tab t; t.currentUrl = wide;
+    PrepareTabTransition(true);
+    Tab t; t.id = m_nextTabId++; t.currentUrl = wide;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
-    // 与 NewTab() 同样的作废流程:换 op 序号让在途回调失效,清导航栈/缩放/标题。
-    ++m_opSeq;
-    m_interacting = false;
-    if (m_loadWatchdog) m_loadWatchdog->Stop();
-    m_loading = false;
+    SaveTabs();
     m_navStack.clear(); m_navIndex = -1;
     m_currentUrl.clear(); m_currentTitle.clear();
     m_pageScale = 1.0f;
@@ -7586,10 +8684,79 @@ void MainPage::AnswerActivePrompt(const char* answerUtf8)
 // 文件的,而 App Container 只对自己的目录有可靠的路径级访问权;picker 给的是 StorageFile
 // 的代理访问权,不等于引擎那条读路径一定通。复制一份到 LocalState\uploads 是唯一稳的做法,
 // 代价是一次磁盘拷贝(不占内存)。
+static void DeleteUploadCopies(const std::vector<UploadStagingPolicy::StagedCopy>& copies)
+{
+    for (const auto& copy : copies)
+        DeleteFileW(Utf8ToWide(copy.path).c_str());
+}
+
+void MainPage::SweepUploadStagingFolder()
+{
+    const std::wstring directory = LocalStateDir();
+    if (directory.empty()) return;
+    const std::wstring pattern = directory + L"\\uploads\\*";
+    const uint64_t now = GetTickCount64();
+    const uint64_t cutoff = now > UploadStagingPolicy::RetentionMs
+        ? now - UploadStagingPolicy::RetentionMs : 0;
+    CoreDispatcher^ dispatcher = Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+    try {
+        std::thread([dispatcher, self, pattern, cutoff]() {
+            std::vector<std::wstring> candidates;
+            WIN32_FIND_DATAW data {};
+            HANDLE search = FindFirstFileW(pattern.c_str(), &data);
+            if (search != INVALID_HANDLE_VALUE) {
+                unsigned scanned = 0;
+                do {
+                    if (++scanned > 128) break;
+                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    ULARGE_INTEGER modified {};
+                    modified.LowPart = data.ftLastWriteTime.dwLowDateTime;
+                    modified.HighPart = data.ftLastWriteTime.dwHighDateTime;
+                    // FILETIME is 100 ns since 1601; compare in the same units.
+                    const uint64_t cutoffFileTime = cutoff == 0 ? 0
+                        : (cutoff + 11644473600000ull) * 10000ull;
+                    if (cutoff == 0 || modified.QuadPart >= cutoffFileTime) continue;
+                    candidates.push_back(std::wstring(data.cFileName));
+                } while (FindNextFileW(search, &data));
+                ::FindClose(search);
+            }
+            try {
+                dispatcher->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler(
+                    [self, candidates, cutoff]() {
+                        MainPage^ page = self.Get();
+                        if (!page || cutoff == 0) return;
+                        for (const auto& name : candidates) {
+                            const std::string path = WideToUtf8(LocalStateDir() + L"\\uploads\\" + name);
+                            if (!page->m_uploadStaging.Contains(path))
+                                DeleteFileW(Utf8ToWide(path).c_str());
+                        }
+                    }));
+            } catch (...) {}
+        }).detach();
+    } catch (...) {}
+}
+
+void MainPage::CleanupUploadStaging(bool sweepOrphans)
+{
+    const auto expired = m_uploadStaging.Cleanup(m_uploadGeneration, GetTickCount64());
+    std::vector<UploadStagingPolicy::StagedCopy> copies;
+    for (const auto& file : expired) copies.push_back(file.copy);
+    DeleteUploadCopies(copies);
+    if (sweepOrphans) SweepUploadStagingFolder();
+}
+
+void MainPage::InvalidateUploadStaging()
+{
+    ++m_uploadGeneration;
+    m_uploadRequestId = 0;
+    CleanupUploadStaging();
+}
+
 void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload)
 {
     // payload = "<0|1 多选>\t<accept>\t<accept>..."
-    bool multiple = (!payload.empty() && payload[0] == '1');
+    const bool multiple = (!payload.empty() && payload[0] == '1');
     std::vector<std::wstring> accepts;
     {
         size_t pos = payload.find('\t');
@@ -7602,21 +8769,124 @@ void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload
         }
     }
 
-    auto answer = [](unsigned long long reqId, std::shared_ptr<std::vector<std::wstring>> paths) {
-        // 把 N 条路径打成 "utf8\0utf8\0..." 一块缓冲交给引擎线程(C ABI 约定)。
+    CleanupUploadStaging(true);
+    const unsigned long long generation = m_uploadGeneration;
+    m_uploadRequestId = id;
+    auto batch = std::make_shared<UploadStagingPolicy::SelectionBatch>(multiple ? 0 : 1);
+    batch->SetByteBudget(UploadStagingPolicy::MaxStagedBytes - m_uploadStaging.Bytes());
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    CoreDispatcher^ dispatcher = this->Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+
+    const auto postAnswer = [](unsigned long long requestId,
+        std::shared_ptr<std::vector<UploadStagingPolicy::StagedCopy>> paths) {
         auto blob = std::make_shared<std::vector<char>>();
         int count = 0;
         if (paths) {
-            for (const auto& p : *paths) {
-                std::string u8 = WideToUtf8(p);
-                blob->insert(blob->end(), u8.begin(), u8.end());
+            for (const auto& path : *paths) {
+                const std::string utf8 = path.path;
+                blob->insert(blob->end(), utf8.begin(), utf8.end());
                 blob->push_back('\0');
                 ++count;
             }
         }
-        blob->push_back('\0');   // 保证非空,c_str 式读取有终止符
-        WebEngine::instance().post([reqId, blob, count]() {
-            try { WebCoreCompleteFileChooser(reqId, blob->data(), count); } catch (...) {}
+        blob->push_back('\0');
+        WebEngine::instance().post([requestId, blob, count]() {
+            try { WebCoreCompleteFileChooser(requestId, blob->data(), count); } catch (...) {}
+        });
+    };
+
+    const auto finish = [dispatcher, self, id, generation, batch, finished, postAnswer](
+        UploadStagingPolicy::BatchSnapshot snapshot) {
+        if (snapshot.status == UploadStagingPolicy::BatchStatus::Pending) return;
+        if (finished->exchange(true)) return;
+        try {
+            dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                [self, id, generation, snapshot, postAnswer, dispatcher]() {
+                    MainPage^ page = self.Get();
+                    if (!page) { DeleteUploadCopies(snapshot.copies); return; }
+                    if (generation != page->m_uploadGeneration) {
+                        DeleteUploadCopies(snapshot.copies);
+                        return;
+                    }
+                    if (id != page->m_uploadRequestId) {
+                        DeleteUploadCopies(snapshot.copies);
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    page->m_uploadRequestId = 0;
+                    using UploadStagingPolicy::BatchStatus;
+                    if (snapshot.status == BatchStatus::Cancelled) {
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    if (snapshot.status == BatchStatus::CopyError) {
+                        DeleteUploadCopies(snapshot.copies);
+                        page->TitleText->Text = L8(L"无法复制所选文件，未上传任何内容", L"Could not copy selected files; nothing was uploaded");
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    if (snapshot.status == BatchStatus::LimitError) {
+                        DeleteUploadCopies(snapshot.copies);
+                        page->TitleText->Text = L8(L"所选文件过多，未上传任何内容", L"Too many selected files; nothing was uploaded");
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    auto paths = std::make_shared<std::vector<UploadStagingPolicy::StagedCopy>>(snapshot.copies);
+                    if (!page->m_uploadStaging.TryAdd(snapshot.copies, generation, GetTickCount64())) {
+                        DeleteUploadCopies(snapshot.copies);
+                        page->TitleText->Text = L8(L"上传临时空间不足，未上传任何内容", L"Upload staging is full; nothing was uploaded");
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    // Paths stay registered until the engine call consumes them,
+                    // then remain for a bounded grace period for asynchronous reads.
+                    postAnswer(id, paths);
+                    WebEngine::instance().post([dispatcher, self, generation, paths]() {
+                        try {
+                            dispatcher->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler(
+                                [self, generation, paths]() {
+                                    MainPage^ page = self.Get();
+                                    if (!page) return;
+                                    for (const auto& path : *paths)
+                                        page->m_uploadStaging.MarkDispatched(path.path, GetTickCount64());
+                                    if (generation != page->m_uploadGeneration) {
+                                        auto expired = page->m_uploadStaging.Cleanup(
+                                            page->m_uploadGeneration, GetTickCount64());
+                                        std::vector<UploadStagingPolicy::StagedCopy> copies;
+                                        for (const auto& file : expired) copies.push_back(file.copy);
+                                        DeleteUploadCopies(copies);
+                                    }
+                                }));
+                        } catch (...) {}
+                    });
+                }));
+        } catch (...) {
+            DeleteUploadCopies(snapshot.copies);
+        }
+    };
+
+    const auto copyOne = [batch, finish](unsigned index, Windows::Storage::StorageFile^ file,
+        Windows::Storage::StorageFolder^ folder) {
+        concurrency::create_task([file, folder, batch]() {
+            auto properties = concurrency::create_task(file->GetBasicPropertiesAsync()).get();
+            UploadStagingPolicy::PreparedCopy result;
+            if (!batch->ReserveBytes(properties->Size)) {
+                result.limitExceeded = true;
+                return result;
+            }
+            auto copy = concurrency::create_task(file->CopyAsync(folder, file->Name,
+                Windows::Storage::NameCollisionOption::GenerateUniqueName)).get();
+            result.copy.path = WideToUtf8(std::wstring(copy->Path->Data()));
+            result.copy.bytes = properties->Size;
+            return result;
+        }).then([batch, finish, index](concurrency::task<UploadStagingPolicy::PreparedCopy> task) {
+            UploadStagingPolicy::PreparedCopy prepared;
+            bool success = false;
+            try { prepared = task.get(); success = !prepared.limitExceeded; } catch (...) {}
+            if (prepared.limitExceeded) batch->RejectLimit();
+            batch->Complete(index, prepared.copy, success);
+            finish(batch->Snapshot());
         });
     };
 
@@ -7624,71 +8894,62 @@ void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload
         auto picker = ref new Windows::Storage::Pickers::FileOpenPicker();
         picker->ViewMode = Windows::Storage::Pickers::PickerViewMode::List;
         picker->SuggestedStartLocation = Windows::Storage::Pickers::PickerLocationId::DocumentsLibrary;
-
-        // FileTypeFilter 不能为空,否则 picker 直接抛。只有 ".ext" 形式能直接用;
-        // MIME(image/png、image/*)这里映射不了,退化成 "*"(全部文件)——比拒绝弹窗好。
         bool anyExtension = false;
-        for (const auto& a : accepts) {
-            if (!a.empty() && a[0] == L'.') {
-                picker->FileTypeFilter->Append(ref new String(a.c_str()));
+        for (const auto& accept : accepts) {
+            if (!accept.empty() && accept[0] == L'.') {
+                picker->FileTypeFilter->Append(ref new String(accept.c_str()));
                 anyExtension = true;
             }
         }
-        if (!anyExtension)
-            picker->FileTypeFilter->Append(ref new String(L"*"));
+        if (!anyExtension) picker->FileTypeFilter->Append(ref new String(L"*"));
 
-        std::wstring uploadDir = LocalStateDir() + L"\\uploads";
-        auto uploadDirW = ref new String(uploadDir.c_str());
-
-        // LocalState\uploads:每次导航不清理(下载目录同理),用 GenerateUniqueName 防重名覆盖。
         auto localFolder = Windows::Storage::ApplicationData::Current->LocalFolder;
         concurrency::create_task(localFolder->CreateFolderAsync(ref new String(L"uploads"),
                 Windows::Storage::CreationCollisionOption::OpenIfExists))
-            .then([picker, multiple, id, answer](Windows::Storage::StorageFolder^ folder) {
-                if (!folder) { answer(id, nullptr); return; }
-
-                if (multiple) {
-                    concurrency::create_task(picker->PickMultipleFilesAsync())
-                        .then([folder, id, answer](Windows::Foundation::Collections::IVectorView<Windows::Storage::StorageFile^>^ files) {
-                            if (!files || files->Size == 0) { answer(id, nullptr); return; }
-                            auto paths = std::make_shared<std::vector<std::wstring>>();
-                            auto pending = std::make_shared<unsigned>(files->Size);
-                            for (unsigned i = 0; i < files->Size; ++i) {
-                                Windows::Storage::StorageFile^ f = files->GetAt(i);
-                                concurrency::create_task(f->CopyAsync(folder, f->Name,
-                                        Windows::Storage::NameCollisionOption::GenerateUniqueName))
-                                    .then([paths, pending, id, answer](concurrency::task<Windows::Storage::StorageFile^> t) {
-                                        try {
-                                            Windows::Storage::StorageFile^ copy = t.get();
-                                            if (copy) paths->push_back(std::wstring(copy->Path->Data()));
-                                        } catch (...) { }
-                                        // 全部拷贝完(不论成败)才回话,少一条也不能提前回。
-                                        if (--(*pending) == 0)
-                                            answer(id, paths);
-                                    });
+            .then([picker, multiple, batch, finish, copyOne](concurrency::task<Windows::Storage::StorageFolder^> task) {
+                Windows::Storage::StorageFolder^ folder = nullptr;
+                try { folder = task.get(); } catch (...) {}
+                if (!folder) {
+                    batch->Cancel();
+                    finish(batch->Snapshot());
+                    return;
+                }
+                if (!multiple) {
+                    concurrency::create_task(picker->PickSingleFileAsync())
+                        .then([folder, batch, finish, copyOne](concurrency::task<Windows::Storage::StorageFile^> task) {
+                            Windows::Storage::StorageFile^ file = nullptr;
+                            try { file = task.get(); } catch (...) {}
+                            if (!file) {
+                                batch->Cancel();
+                                finish(batch->Snapshot());
+                                return;
                             }
+                            copyOne(0, file, folder);
                         });
                     return;
                 }
-
-                concurrency::create_task(picker->PickSingleFileAsync())
-                    .then([folder, id, answer](Windows::Storage::StorageFile^ file) {
-                        if (!file) { answer(id, nullptr); return; }   // 用户取消
-                        concurrency::create_task(file->CopyAsync(folder, file->Name,
-                                Windows::Storage::NameCollisionOption::GenerateUniqueName))
-                            .then([id, answer](concurrency::task<Windows::Storage::StorageFile^> t) {
-                                auto paths = std::make_shared<std::vector<std::wstring>>();
-                                try {
-                                    Windows::Storage::StorageFile^ copy = t.get();
-                                    if (copy) paths->push_back(std::wstring(copy->Path->Data()));
-                                } catch (...) { }
-                                answer(id, paths);
-                            });
+                concurrency::create_task(picker->PickMultipleFilesAsync())
+                    .then([folder, batch, finish, copyOne](concurrency::task<Windows::Foundation::Collections::IVectorView<Windows::Storage::StorageFile^>^> task) {
+                        Windows::Foundation::Collections::IVectorView<Windows::Storage::StorageFile^>^ files = nullptr;
+                        try { files = task.get(); } catch (...) {}
+                        if (!files || files->Size == 0) {
+                            batch->Cancel();
+                            finish(batch->Snapshot());
+                            return;
+                        }
+                        if (files->Size > UploadStagingPolicy::MaxStagedFiles) {
+                            batch->RejectLimit();
+                            finish(batch->Snapshot());
+                            return;
+                        }
+                        batch->SetExpectedCount(files->Size);
+                        for (unsigned i = 0; i < files->Size; ++i)
+                            copyOne(i, files->GetAt(i), folder);
                     });
             });
     } catch (...) {
-        // picker 起不来(无 UI/权限/低内存):必须回一个取消,否则页面永远等着。
-        answer(id, nullptr);
+        batch->Cancel();
+        finish(batch->Snapshot());
     }
 }
 
@@ -7747,11 +9008,13 @@ void MainPage::DoFind(int mode)
             else if (mode == 0) rc = WebCoreFindString(q.c_str(), /*matchCase*/ 0, /*wrap*/ 1, rgba->data());
             else rc = WebCoreFindNext(mode == 1 ? 1 : 0, rgba->data());
         } catch (...) { rc = -1000; }
+        const int paintPath = rc >= 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         int fw = 0, fh = 0; EngineFrameSize(fw, fh);
         int rcCopy = rc; int modeCopy = mode; bool clearCopy = clear;
+        int paintPathCopy = paintPath;
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal,
-                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, modeCopy, clearCopy, present, mySeq]() {
+                ref new DispatchedHandler([self, rgba, fw, fh, rcCopy, paintPathCopy, modeCopy, clearCopy, mySeq]() {
                     MainPage^ s = self.Get(); if (!s) return;
                     if (s->m_opSeq != mySeq) return;   // 被更新操作/看门狗取代
                     s->m_interacting = false;
@@ -7765,6 +9028,7 @@ void MainPage::DoFind(int mode)
                         s->FindCount->Text = ref new String(L"");
                         return;
                     }
+                    s->ApplyPaintPath(paintPathCopy);
                     s->PresentSoftwareFrame(rgba, fw, fh);
                     s->m_lastFrameHash = 0;
                     if (clearCopy) s->FindCount->Text = ref new String(L"");
@@ -7799,15 +9063,16 @@ static const size_t kMaxTabSnapshots = 3;   // 3 × 720×1080×4 ≈ 9 MB 上限
 //   UI 线程只 post,不等 —— 线程铁律:UI 绝不同步 wait 引擎。
 void MainPage::CaptureActiveTabSnapshot()
 {
-    if (!m_sessionActive) return;   // 主页/错误页:无会话可读回,而且它们本来就是本地秒开
+    if (!m_sessionActive || m_loading) return;   // 旧会话或半加载画面不能用作当前标签的快照
     const int idx = m_activeTab;
     if (idx < 0 || idx >= (int)m_tabs.size()) return;
+    const unsigned long long tabId = m_tabs[idx].id;
     const bool gpu = m_gpuPresent;
     const std::wstring url = m_currentUrl;   // 防串位:回调落地时按 URL 校验这一格还是同一个页面
     CoreDispatcher^ disp = this->Dispatcher;
     Platform::Agile<MainPage^> self(this);
     const unsigned long long seq = ++m_snapSeq;
-    WebEngine::instance().post([disp, self, idx, gpu, url, seq]() {
+    WebEngine::instance().post([disp, self, tabId, gpu, url, seq]() {
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         // Apotheosis (landscape/rotation): the viewport the engine is about to paint at, read on
         //   the engine thread so it is the one the pixels really have (kW/kH move on the UI thread
@@ -7824,12 +9089,13 @@ void MainPage::CaptureActiveTabSnapshot()
         } catch (...) { rc = -1; }
         if (rc != 0) return;   // 抓不到就没有快照,退回原来的行为(零回归)
         try {
-            disp->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler([self, rgba, idx, url, seq, snapW, snapH]() {
+            disp->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler([self, rgba, tabId, url, seq, snapW, snapH]() {
                 MainPage^ s = self.Get();
                 if (!s) return;
-                if (idx < 0 || idx >= (int)s->m_tabs.size()) return;   // 期间关过标签
+                const int idx = s->FindTabIndexById(tabId);
+                if (idx < 0) return;                                   // 期间关过标签
                 if (idx == s->m_activeTab) return;                     // 又切回来了:活动标签不留快照
-                if (s->m_tabs[idx].currentUrl != url) return;          // 索引左移/该格换了页面
+                if (s->m_tabs[idx].currentUrl != url) return;          // 同一个标签换了页面
                 s->m_tabs[idx].snapshot = rgba;
                 s->m_tabs[idx].snapSeq = seq;
                 s->m_tabs[idx].snapW = snapW;
@@ -7906,60 +9172,82 @@ void MainPage::HideTabSnapshot()
     m_snapBmp = nullptr;
 }
 
+void MainPage::PrepareTabTransition(bool captureCurrent)
+{
+    EndGesture(GestureEnd::TabSwitch);
+    HideActionMenu();
+    HideSuggestions();
+    DismissKeyboardForOverlay();
+    if (captureCurrent)
+        CaptureActiveTabSnapshot();
+    ++m_opSeq;
+    m_interacting = false;
+    if (m_loadWatchdog) m_loadWatchdog->Stop();
+    SetLoading(false);
+    CancelPendingFirstNav();
+}
+
 void MainPage::SaveActiveTab()
 {
     if (m_activeTab < 0 || m_activeTab >= (int)m_tabs.size()) return;
     Tab& t = m_tabs[m_activeTab];
     t.navStack = m_navStack;
     t.navIndex = m_navIndex;
-    t.currentUrl = m_currentUrl.empty() ? L"about:home" : m_currentUrl;
+    const auto url = m_currentUrl.empty() ? std::wstring(L"about:home") : m_currentUrl;
+    if (t.currentUrl != url)
+        t.viewport = {};
+    t.currentUrl = url;
     t.currentTitle = m_currentTitle;
-    t.pageScale = m_pageScale;
+    if (!m_loading && m_sessionActive && !m_pdfViewer) {
+        t.viewport = {};
+        t.viewport.scale = m_pageScale;
+        if (m_scrollStateValid && m_scrollStateScale == m_pageScale) {
+            t.viewport.scrollX = m_scrollX;
+            t.viewport.scrollY = m_scrollY;
+            t.viewport.width = m_viewW;
+            t.viewport.height = m_viewH;
+        }
+    }
+}
+
+int MainPage::FindTabIndexById(unsigned long long id) const
+{
+    for (size_t i = 0; i < m_tabs.size(); ++i) {
+        if (m_tabs[i].id == id)
+            return static_cast<int>(i);
+    }
+    return -1;
 }
 
 void MainPage::RestoreTab(int i)
 {
     if (i < 0 || i >= (int)m_tabs.size()) return;
-    // Apotheosis (review 2026-09-04 item 3): the gesture that opened the switcher belongs to the
-    //   tab we are leaving. NavigateTo() below ends it too, but not before ShowTabSnapshot()/the
-    //   scale restore have run against gesture state from another page.
-    EndGesture(GestureEnd::TabSwitch);
+    PrepareTabTransition(false);
     m_activeTab = i;
+    SaveTabs();
     const Tab& t = m_tabs[i];
     m_navStack = t.navStack;
     m_navIndex = t.navIndex;
     m_currentUrl = t.currentUrl;
     m_currentTitle = t.currentTitle;
-    m_pageScale = t.pageScale;
-    // 切到该标签:作废在途、清加载锁,重载其 URL 重建单热会话。
-    ++m_opSeq;
-    m_interacting = false;
-    if (m_loadWatchdog) m_loadWatchdog->Stop();
-    SetLoading(false);          // 同 NewTab:复位进度条/图标,并清掉 GPU 优先拦截置的加载态
-    CancelPendingFirstNav();    // 上一个标签攒下的待发导航不许打进这个标签
     UpdateNavButtons();
     UpdateLockIcon();
     m_urlSyncing = true;
     UrlBox->Text = ref new String(m_currentUrl == L"about:home" ? L"" : m_currentUrl.c_str());
     m_urlSyncing = false;
     ShowTabSnapshot(i);   // Apotheosis: 先贴上次离开这个标签时的画面,重载在下面跑
-    NavigateTo(ref new String(m_currentUrl.c_str()), false);
+    NavigateTo(ref new String(m_currentUrl.c_str()), false, true, t.viewport);
 }
 
 void MainPage::NewTab()
 {
-    EndGesture(GestureEnd::TabSwitch);   // Apotheosis (review 2026-09-04 item 3): see RestoreTab
+    EndGesture(GestureEnd::TabSwitch);
     SaveActiveTab();
-    CaptureActiveTabSnapshot();   // Apotheosis: 离开的标签留一帧,切回来时秒出画面
-    Tab t; t.currentUrl = g_homeUrl;
+    PrepareTabTransition(true);
+    Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
     m_tabs.push_back(t);
     m_activeTab = (int)m_tabs.size() - 1;
-    // 清空全局,作废在途,重载主页。
-    ++m_opSeq;
-    m_interacting = false;
-    if (m_loadWatchdog) m_loadWatchdog->Stop();
-    SetLoading(false);          // 直接写 m_loading 会漏掉进度条/地址栏图标复位(GPU 优先拦截也置过它)
-    CancelPendingFirstNav();    // 上一个标签攒下的待发导航不许打进新标签
+    SaveTabs();
     m_navStack.clear(); m_navIndex = -1;
     m_currentUrl.clear(); m_currentTitle.clear();
     m_pageScale = 1.0f;
@@ -7970,14 +9258,15 @@ void MainPage::NewTab()
 void MainPage::CloseTab(int i)
 {
     if (i < 0 || i >= (int)m_tabs.size()) return;
+    SaveActiveTab();
     bool wasActive = (i == m_activeTab);
     m_tabs.erase(m_tabs.begin() + i);
     if (m_tabs.empty()) {                      // 关到空:留一个主页标签
-        Tab t; t.currentUrl = g_homeUrl;
+        PrepareTabTransition(false);
+        Tab t; t.id = m_nextTabId++; t.currentUrl = g_homeUrl;
         m_tabs.push_back(t);
         m_activeTab = 0;
-        ++m_opSeq; m_interacting = false; if (m_loadWatchdog) m_loadWatchdog->Stop();
-        SetLoading(false); CancelPendingFirstNav();   // 同 NewTab/RestoreTab
+        SaveTabs();
         m_navStack.clear(); m_navIndex = -1; m_currentUrl.clear(); m_currentTitle.clear(); m_pageScale = 1.0f;
         UpdateTabCount();
         NavigateTo(ref new String(g_homeUrl.c_str()), true);
@@ -7985,6 +9274,7 @@ void MainPage::CloseTab(int i)
     }
     if (m_activeTab >= (int)m_tabs.size()) m_activeTab = (int)m_tabs.size() - 1;
     else if (i < m_activeTab) m_activeTab--;   // 索引左移
+    SaveTabs();
     UpdateTabCount();
     if (wasActive) RestoreTab(m_activeTab);    // 关掉的是活动标签 → 载入新活动标签
 }
@@ -8047,10 +9337,12 @@ void MainPage::RebuildTabSwitcher()
         sw->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
         sw->HorizontalContentAlignment = Windows::UI::Xaml::HorizontalAlignment::Stretch;
         sw->Content = MakeRow(ref new String(title.c_str()), ref new String(sub.c_str()), active ? accent : white);
-        sw->Click += ref new RoutedEventHandler([self, idx](Platform::Object^, RoutedEventArgs^) {
+        sw->Click += ref new RoutedEventHandler([self, tabId = t.id](Platform::Object^, RoutedEventArgs^) {
             MainPage^ s = self.Get(); if (!s) return;
+            const int target = s->FindTabIndexById(tabId);
+            if (target < 0) return;
             s->HideTabSwitcher();
-            s->SwitchTab(idx);
+            s->SwitchTab(target);
         });
         cell->Children->Append(sw);
 
@@ -8062,9 +9354,11 @@ void MainPage::RebuildTabSwitcher()
         cb->Width = 44; cb->Height = 44;
         cb->HorizontalAlignment = Windows::UI::Xaml::HorizontalAlignment::Right;
         cb->VerticalAlignment = Windows::UI::Xaml::VerticalAlignment::Center;
-        cb->Click += ref new RoutedEventHandler([self, idx](Platform::Object^, RoutedEventArgs^) {
+        cb->Click += ref new RoutedEventHandler([self, tabId = t.id](Platform::Object^, RoutedEventArgs^) {
             MainPage^ s = self.Get(); if (!s) return;
-            s->CloseTab(idx);
+            const int target = s->FindTabIndexById(tabId);
+            if (target < 0) return;
+            s->CloseTab(target);
             s->RebuildTabSwitcher();
         });
         cell->Children->Append(cb);
@@ -8337,14 +9631,16 @@ void MainPage::UpdateEngineViewport(const char* why, bool force, int forceW, int
     Platform::Agile<MainPage^> self(this);
     unsigned long long mySeq = m_opSeq;   // as PumpScroll: not a token of its own, but superseded by one
     WebEngine::instance().post([disp, self, ew, eh, oldW, oldH, present, staticPage, mySeq, occ]() {
-        auto rgba = AcquireEngineBuffer(present);
+        auto rgba = AcquireEngineBufferForFrame(present);
         int rc = -999, surfW = 0, surfH = 0;
         try { WebCoreSetBottomOcclusion(occ); } catch (...) {}
         try { rc = WebCoreResize(ew, eh, &surfW, &surfH, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         if (rc == 0) NoteEngineFrameSize(ew, eh);   // the engine is on this viewport from here on
         int rcCopy = rc;
+        int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, rcCopy, mySeq, present, staticPage, ew, eh, oldW, oldH, surfW, surfH]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, rcCopy, paintPathCopy, mySeq, staticPage, ew, eh, oldW, oldH, surfW, surfH]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 // What ANGLE really made of it (traced on the UI thread - WriteStage has one
                 //   truncate-once static and is not written for two writers). If this ever stops
@@ -8484,7 +9780,10 @@ void MainPage::UpdateEngineViewport(const char* why, bool force, int forceW, int
                 //   no session), and RenderStaticPage's own frame is on its way - presenting this
                 //   one would be a black flash between the two. (rcCopy is 0 here: every failure
                 //   returned above.)
-                if (!present && !staticPage) s->PresentSoftwareFrame(rgba, ew, eh);
+                if (!staticPage) {
+                    s->ApplyPaintPath(paintPathCopy);
+                    s->PresentSoftwareFrame(rgba, ew, eh);
+                }
                 s->m_lastFrameHash = 0;              // force the next live frame to be re-shown
                 if (!staticPage) {
                     s->SyncLinksAfterScroll();       // the hit table was built for the old layout
@@ -8529,6 +9828,7 @@ void MainPage::RenderStaticPage(const char* why)
         auto rgba = std::make_shared<std::vector<uint8_t>>(EngineBufferBytes(), 0);
         int rc = -999;
         try { rc = WebCoreRenderHtml(html.c_str(), w, h, rgba->data()); } catch (...) { rc = -1000; }
+        const int paintPath = rc == 0 ? WebCoreGetLastPaintPath() : WEBCORE_PAINT_PATH_NONE;
         if (rc == 0) NoteEngineFrameSize(w, h);
         auto links = std::make_shared<std::vector<Harness::PageLink>>();
         try {
@@ -8542,11 +9842,13 @@ void MainPage::RenderStaticPage(const char* why)
             }
         } catch (...) {}
         const int rcCopy = rc;
+        const int paintPathCopy = paintPath;
         try {
-            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, w, h, links, rcCopy, mySeq]() {
+            disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler([self, rgba, w, h, links, rcCopy, paintPathCopy, mySeq]() {
                 MainPage^ s = self.Get(); if (!s) return;
                 if (s->m_opSeq != mySeq) return;
                 if (rcCopy != 0) return;
+                s->ApplyPaintPath(paintPathCopy);
                 s->PresentSoftwareFrame(rgba, w, h);
                 s->m_pageLinks = *links;
                 s->m_lastFrameHash = 0;
@@ -8711,7 +10013,7 @@ void MainPage::EnableGpu()
                     // path, now much easier to hit since the size gate delays GpuInit by up to 2 s.
                     // The page is loading with software compositing; OnNavDone's zoom/GPU handling
                     // covers it from there.
-                    else if (!s->m_gpuStartupBegun && !s->m_currentUrl.empty() && s->m_currentUrl != L"about:home")
+                    else if (!s->m_gpuStartupBegun && !s->m_loading && !s->m_currentUrl.empty() && s->m_currentUrl != L"about:home")
                         s->NavigateTo(ref new String(s->m_currentUrl.c_str()), false);   // 重载使合成+直呈现生效
                 } else {
                     // 同上:只隐不折叠。GpuInit 可能是"窗口表面已建、TextureMapper 才失败"(rc=-22),
@@ -8793,13 +10095,11 @@ void MainPage::StartPendingFirstNav()
     std::wstring u = m_pendingFirstNav;
     bool push = m_pendingFirstNavPush;
     m_pendingFirstNav.clear();
-    SetLoading(false);   // 拦截时置的"等 GpuInit"状态;不清 NavigateTo 会在 m_loading 处早退
-    NavigateTo(ref new String(u.c_str()), push);
+    NavigateTo(ref new String(u.c_str()), push, false);
 }
 
 // 兜底:6 s 到点导航还没出去 → 无论如何发出去(GpuInit 卡住/触发源全没来)。
-// 迟到的 EnableGpu 回调此时看到 m_pendingFirstNav 为空,只会走它原来的"重载当前页"分支,而那条
-// 分支在加载中(m_loading)会自行早退 → 不会变成两次加载。
+// 迟到的 EnableGpu 回调见到 m_pendingFirstNav 为空后,不会再次发出启动导航。
 void MainPage::OnStartupNavTimer(Platform::Object^, Platform::Object^)
 {
     if (m_startupNavTimer) m_startupNavTimer->Stop();

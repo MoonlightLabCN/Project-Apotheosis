@@ -42,6 +42,9 @@
 
 #include "WebCoreDriver.h"
 #include "PortPerf.h"    // Apotheosis: M4 perf probes called from the port-layer clients
+#include "PortPerfLog.h" // Apotheosis: portable CSV ring + last-nav snapshot (host-tested)
+#include "PortFrameBudget.h" // Apotheosis: bounded live-frame interval/CPU/drop metrics
+#include "UserAgentPolicy.h"
 
 #include <cstdint>
 #include <cctype>        // std::tolower(下载响应头大小写无关匹配 Set-Cookie)
@@ -186,6 +189,10 @@ unsigned wkWinUWPTexmapVisibleHoles();
 #include <WebCore/FontLoadTimingOverride.h>  // Apotheosis (M4): FontLoadTimingOverride::Swap
 #include <WebCore/LocalFrame.h>          // WebCore::LocalFrame
 #include <WebCore/LocalFrameInlines.h>   // inline LocalFrame::document()/protectedDocument()
+#include <WebCore/HitTestResult.h>
+#include <WebCore/FrameSelection.h>
+#include <WebCore/RenderObject.h>
+#include <wtf/text/TextBreakIterator.h>
 #include <WebCore/LocalFrameView.h>      // WebCore::LocalFrameView
 #include <WebCore/DocumentView.h>        // inline LocalFrame::view()/protectedView()
 #include <WebCore/FrameLoader.h>         // FrameLoader::activeDocumentLoader
@@ -306,6 +313,7 @@ unsigned wkWinUWPTexmapVisibleHoles();
 #include <WebCore/RenderView.h>             // view->renderView()->compositor()
 #include <WebCore/RenderLayerCompositor.h>  // compositor().frameViewDidScroll()(同步 TextureMapper 路径滚动)
 #include <memory>                           // std::unique_ptr
+#include "GpuPresentFallback.h"             // checked present result + latched software fallback
 
 // Installs the PlatformStrategies singleton (loader strategy = WebResourceLoadScheduler).
 // Defined in port/PortPlatformStrategies.cpp. Idempotent.
@@ -333,6 +341,7 @@ enum : int {
     kErrBusy         = -13,   // 已在 pump 中(重入保护)
     kErrFrameGone    = -14,   // 交互后主帧消失(会话已坏)
     kErrEditingRefused = -15, // 编辑命令被拒:无选中/不可编辑/剪贴板缓冲空(0.2.5.15 复制粘贴)
+    kErrLoadCancelled = -16,
 };
 
 // Apotheosis: public render surfaces are backed by ARM32 allocations or GPU
@@ -667,7 +676,8 @@ extern "C" bool g_apoUaMobile = true;  // UA 开关:true=移动 iPhone(默认),f
 extern "C" char g_apoCustomUA[2048] = {0};  // 自定义 UA:非空则覆盖 mobile/desktop。WebCoreSetUserAgentString 设。
 // Apotheosis (M4 load waterfall, 2026-09-07): "perf logging is armed", read by WebKit's
 // CurlRequest::didReceiveHeader (WK_WINUWP) on the curl worker thread. Set together with
-// g_perfOn in WebCoreSetPerfLogPath; off in the shipping default, so the per-response URL copy
+// g_perfLog.enabled() in WebCoreSetPerfLogPath; off in the shipping default, so the per-response
+// URL copy
 // and main-thread hop that feed the waterfall cost nothing on a normal run.
 extern "C" bool g_apoNetTimingOn = false;
 // Apotheosis (privacy review): speculation-rules prefetch.
@@ -691,6 +701,11 @@ static std::vector<uint8_t> g_caBytes;  // CA 根证书字节副本,供 WebCoreD
 // 严格 gate 开合成的两个开关 + PortChromeClient——GPU 未起时走纯软件 cairo(老设备/未起 GPU 的
 // 通用稳定底座,零回归)。无条件开合成是 0.1.7.1 真机闪退的根因。
 static bool g_gpuActive = false;
+// Apotheosis: a direct-present failure disables GPU painting immediately. This
+// is deliberately independent of the still-live GL objects: no later frame may
+// call makeContextCurrent/swapBuffers until WebCoreGpuInit recovers the context.
+static GpuPresentLatch g_gpuPresentFallback;
+static WebCorePaintPath g_lastPaintPath = WEBCORE_PAINT_PATH_NONE;
 // M2 GPU 状态(只在唯一引擎线程访问;WebCoreGpuInit 建,故意不析构=随进程存活,避免退出时跨线程 eglDestroy)。
 static WebCore::GLContext* g_glContext = nullptr;
 static WebCore::TextureMapper* g_textureMapper = nullptr;
@@ -980,11 +995,7 @@ static size_t webcoreDownloadWrite(void* ptr, size_t size, size_t nmemb, void* s
 // 在服务端被识别成两个不同客户端(有的站点会因此拒绝或返回不同内容)。
 static const char* currentUserAgent()
 {
-    if (g_apoCustomUA[0])
-        return g_apoCustomUA;
-    if (g_apoUaMobile)
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1";
-    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
+    return UserAgentPolicy::Resolve(g_apoCustomUA, g_apoUaMobile);
 }
 
 // 下载过程中收到的 Set-Cookie,连同"收到它时的有效 URL"一起缓存,传输结束后再统一写回
@@ -1283,10 +1294,16 @@ static void crashLogWrite(const char* reason, const CONTEXT* ctxOrNull)
             g_jitDiagnosticMode, JSC::Options::useJIT() ? 1 : 0,
             JSC::Options::useBaselineJIT() ? 1 : 0,
             g_jscConfig.startExecutableMemory, g_jscConfig.endExecutableMemory);
+        std::fprintf(fp, "jit-options: dfg=%d regexp=%d forceICFailure=%d\n",
+            JSC::Options::useDFGJIT() ? 1 : 0,
+            JSC::Options::useRegExpJIT() ? 1 : 0,
+            JSC::Options::forceICFailure() ? 1 : 0);
 #endif
         std::fflush(fp);
         if (g_jitDiagnosticMode) {
+            const uintptr_t pc = ctxOrNull->Pc & ~static_cast<uintptr_t>(1);
             uintptr_t lr = ctxOrNull->Lr & ~static_cast<uintptr_t>(1);
+            crashLogBytes(fp, "pc-code", pc >= 256 ? pc - 256 : pc, 384);
             crashLogBytes(fp, "lr-code", lr >= 256 ? lr - 256 : lr, 384);
             crashLogBytes(fp, "exception-stack", ctxOrNull->Sp, 512);
             crashLogBytes(fp, "r0-data", ctxOrNull->R0, 128);
@@ -1556,7 +1573,46 @@ static void __cdecl crashLogPureCallHandler()
 // frame — that would dominate the numbers on a Lumia 950. Timestamps are taken
 // only at phase boundaries, never inside the per-pixel loops.
 // Engine thread only, like the g_last* diagnostics above (deliberately lock-free).
-static std::string g_perfPath;
+using WebCorePort::PerfRow;
+static WebCorePort::PerfLog g_perfLog;
+
+// Frame-budget CPU time is engine-thread CPU, not process CPU (raster workers and
+// the harness must not contaminate it). Read only while perf logging is enabled.
+struct PerfCpuSample {
+    FILETIME kernel { 0, 0 };
+    FILETIME user { 0, 0 };
+};
+
+static bool perfReadCpuSample(PerfCpuSample& sample)
+{
+    FILETIME created {}, exited {}, kernel {}, user {};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return false;
+    sample.kernel = kernel;
+    sample.user = user;
+    return true;
+}
+
+static double perfCpuMilliseconds(const PerfCpuSample& start, const PerfCpuSample& end)
+{
+    auto ticks = [](const FILETIME& value) {
+        return (static_cast<uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+    };
+    const uint64_t elapsed = (ticks(end.kernel) + ticks(end.user))
+        - (ticks(start.kernel) + ticks(start.user));
+    return static_cast<double>(elapsed) / 10000.0; // 100 ns FILETIME ticks -> ms
+}
+
+static bool perfRendererForPath(WebCorePaintPath path, WebCorePort::FrameRenderer& renderer)
+{
+    if (path == WEBCORE_PAINT_PATH_GPU_PRESENT || path == WEBCORE_PAINT_PATH_GPU_READBACK)
+        renderer = WebCorePort::FrameRenderer::Gpu;
+    else if (path == WEBCORE_PAINT_PATH_SOFTWARE)
+        renderer = WebCorePort::FrameRenderer::Software;
+    else
+        return false;
+    return true;
+}
 // Apotheosis (M4 load timeline): LocalState\stage.txt, derived from crash.txt's directory in
 // WebCoreSetCrashLogPath (the same trick console.txt uses below). One human-readable
 // "timeline ..." line per navigation, so the load breakdown is legible without perf.csv.
@@ -1639,189 +1695,6 @@ static void jitStageNote(const char* text)
         std::fclose(fp);
     }
 }
-static bool g_perfOn = false;
-static bool g_perfHeaderDone = false;
-
-// One physical line; the column order must stay in sync with perfFlush()'s fprintf.
-static const char* const kPerfHeader =
-    "seq,kind,url,ms_total,ms_net_commit,ms_net_load,ms_settle,ms_style_layout,ms_render_update,"
-    "ms_flush,ms_backing,ms_paint,ms_readback,ms_swap,ms_blit,frames,subres_started,subres_ok,"
-    "subres_fail,gpu,dfg,w,h,dirty_full,dirty_partial,net_dns,net_connect,net_tls,net_ttfb,http_ver,"
-    "raster_pending,raster_done,raster_posted,raster_cancelled,raster_blocked,wake_count,"
-    // Apotheosis (M4 load timeline): ms since dispatchDidStartProvisionalLoad, empty = never
-    // reached; the n_* pair is cumulative at t_load. ms_style_layout / ms_paint above already
-    // are the per-navigation sums, so the timeline does not duplicate them.
-    "t_firstbyte,t_commit,t_dcl,t_firstpaint,t_load,t_settle,n_scripts,n_subres,"
-    // Apotheosis (2026-09-06): finished tile replays the engine's upload budget pushed to a later
-    // frame. Appended at the END rather than next to the other raster_ columns on purpose - the
-    // analysis notes and scripts address the existing columns by index (the raster_ block starts at
-    // column 31 counting from one), and shifting eight of them to group one new one with them would
-    // break every one of those.
-    "raster_deferred,"
-    // Apotheosis (M4 load waterfall, 2026-09-07): the subresource side of the network, which
-    // the four net_* columns above never covered (they are the main document only). Filled on
-    // "nav" rows from WebCorePortNetTiming, empty everywhere else.
-    //   net_sub_n        subresource responses whose headers arrived during this navigation
-    //   net_sub_conn     of those, how many had to open a TCP connection. With HTTP/2 and a
-    //                    working connection cache this is ~ the number of distinct hosts; if
-    //                    it tracks net_sub_n instead, connection reuse/multiplexing is broken
-    //   net_sub_h1       how many came back over HTTP/1.x (h2 negotiation failed for that host)
-    //   net_sub_ttfb     sum of the per-transfer waits. Divided by the wall time between commit
-    //                    and load it gives the effective parallelism: ~1 means the loader is
-    //                    serialised, ~6-8 means the connection limits are actually being used
-    //   net_sub_last     ms since nav start of the LAST subresource header. Close to t_load =
-    //                    the load event waited for the network; far below it = it waited for us
-    //   settle_why       which pumpLoop rule ended the navigation (quiet / cap-load / cap-dcl /
-    //                    watchdog / frame-gone) - the difference between "the page was done" and
-    //                    "we gave up on it"
-    "net_sub_n,net_sub_conn,net_sub_h1,net_sub_ttfb,net_sub_last,settle_why,"
-    // Apotheosis (M4 load, 2026-09-07): where the *engine thread* was during a navigation. The
-    // pump's settle timer repeats every 50 ms, and RunLoopGeneric schedules the next fire from
-    // the moment the callback starts - so the spacing between two callbacks is 50 ms plus
-    // whatever else ran on the run loop in between (WebCore's own timers: the HTML parser's
-    // yield timer, DOM timers, ScriptRunner, plus every callOnMainThread hop the loader makes
-    // per response). That is the one large bucket nothing measured:
-    //   ms_tick_cb   sum of the settle callbacks themselves (ms_render_update is inside this)
-    //   ms_offpump   sum of max(0, period - max(50 ms, callback)) = main-thread work that was
-    //                NOT ours. On the 2026-09-07 log this is the biggest single bucket of a
-    //                cold news-site load, and it is invisible in every other column
-    //   pump_ticks   settle callbacks (same number as `frames`, kept next to the two above so
-    //                the row is readable on its own)
-    "ms_tick_cb,ms_offpump,pump_ticks,"
-    // Apotheosis (M4 load): the split of ms_offpump, from the scoped
-    // accounting in wtf/ApoLoadPhase.h (armed by pumpLoop, only with perf logging on). Each
-    // bucket holds the *self* time of its scopes, so they never overlap and an inner scope
-    // always beats the generic run-loop one around it:
-    //   off_js       DOMTimer::fired + ScriptController::evaluateInWorld - third-party script
-    //   off_parse    HTMLDocumentParser::pumpTokenizer, including the yield timer's slices
-    //   off_style    Document::resolveStyle + LocalFrameViewLayoutContext::layout that no
-    //                script or parser scope was already paying for
-    //   off_decode   synchronous image decode on the engine thread
-    //   off_timer    a RunLoop timer none of the above named (WebCore has many small ones)
-    //   off_dispatch RunLoop::dispatch / callOnMainThread functions - the loader makes one
-    //                hop per response and per body chunk; off_disp_n is how many ran
-    //   off_other    ms_offpump minus the six, i.e. the run loop's own overhead and whatever
-    //                still has no scope. A large off_other means this list is incomplete
-    "off_js,off_parse,off_style,off_decode,off_timer,off_dispatch,off_disp_n,off_other,"
-    // Apotheosis (M4 load, 2026-09-07): how often, not how long. off_style
-    // is one number for two very different things, and 1.4 s of it on a tech-news site reads the same
-    // whether one style resolution was expensive or the pump forced twenty. Counted in
-    // wtf/ApoLoadPhase.h at the same scopes, over the same window as the buckets:
-    //   style_n   Document::resolveStyle entries          (> ~10 per navigation = the driver is
-    //   layout_n  LocalFrameViewLayoutContext::layout      forcing passes, not the page)
-    //   timer_n   DOMTimer::fired entries                 (drops when the C2.9 alignment works)
-    "style_n,layout_n,timer_n,"
-    // Apotheosis (2026-09-08, docs/TILEGRID-DESIGN.md section 3): why the layers dirty_full
-    // counts were repainted in full, one string cell instead of six more columns so existing
-    // scripts that address raster_deferred and everything before it by index (see the raster_
-    // comment above) keep working - appended at the very END for the same reason. Format
-    // "a/b/c/d/e/f", each a running sum over this operation except f (0 or 1):
-    //   a  layers where m_needsDisplay was set (GraphicsLayerTextureMapper::wkTexmapDirtySrcStats)
-    //   b  layers whose backing store was just created (m_wkNeedsFullRepaint)
-    //   c  layers whose backing store size changed (m_wkBackingStoreSize != m_size)
-    //   d  layers whose contents scale changed (m_wkBackingStoreScale != wkContentsScale)
-    //   e  GraphicsLayerTextureMapper::setNeedsDisplay() calls that flipped m_needsDisplay
-    //      false->true (a superset of forceDirtyTree()'s own calls - see f)
-    //   f  1 if any composite in this operation was one forceDirtyTree() had just walked
-    //      (g_gpuLastCompositeFull), else 0 - the only field NOT counted inside WebCore, so a
-    //      row with e > 0 and f = 0 means WebCore itself asked for the repaint, not the driver
-    "dirty_src,"
-    // Apotheosis (2026-09-08, docs/TILEGRID-DESIGN.md 2.5/3): the TileGrid's only output
-    // the driver reacts to - the sum over this operation's composites of visible cells that drew
-    // NOTHING and had no backdrop behind them (wkWinUWPTexmapVisibleHoles, read once per composite
-    // in gpuPresent). Empty when the operation never composited. 0 = every visible cell had pixels; a small
-    // number for a frame or two after a pinch or a fast pan is the model working (each of those
-    // composites also asks for one more present); a row that stays non-zero with the finger off the
-    // glass is the thing to chase. Appended at the very END for the same reason as dirty_src.
-    "tg_holes\n";
-
-struct PerfRow {
-    unsigned seq = 0;
-    char kind[12] = { 0 };    // nav | scroll | tick | click
-    char url[192] = { 0 };
-    // Phase durations in ms; < 0 means "phase does not apply" → empty CSV cell.
-    double total = -1, netCommit = -1, netLoad = -1, settle = -1, styleLayout = -1,
-           renderUpdate = -1, flush = -1, backing = -1, paint = -1, readback = -1,
-           swap = -1, blit = -1;
-    double domReady = -1;     // no column of its own; ms_net_load falls back to it
-    int frames = -1, subStarted = -1, subOk = -1, subFail = -1;
-    int gpu = 0, dfg = 0, w = 0, h = 0;
-    // Apotheosis (M4): TextureMapper layers repainted in full vs. by dirty rect in this operation
-    // (wkWinUWPTexmapDirtyStats, WebKit winuwp f14d05ff1f); -1 = no composite happened.
-    int dirtyFull = -1, dirtyPartial = -1;
-    // Apotheosis (2026-09-08, docs/TILEGRID-DESIGN.md section 3): per-cause breakdown of
-    // dirtyFull above (wkWinUWPTexmapDirtySrcStats — see dirty_src in kPerfHeader),
-    // accumulated across this operation the same way dirtyFull/dirtyPartial are. -1 = no
-    // composite happened. dirtySrcForceDirty is not a sum: it is 1 if ANY composite in this
-    // operation was one forceDirtyTree() had just walked (g_gpuLastCompositeFull).
-    int dirtySrcNeedsDisplay = -1, dirtySrcStoreCreated = -1, dirtySrcSizeChange = -1,
-        dirtySrcScaleChange = -1, dirtySrcSetNeedsDisplay = -1, dirtySrcForceDirty = -1;
-    // Apotheosis (2026-09-08, docs/TILEGRID-DESIGN.md section 3): tg_holes - the sum of
-    // wkWinUWPTexmapVisibleHoles() over this operation's composites (see the column in
-    // kPerfHeader). -1 = this operation never composited, i.e. nobody could have reported a hole,
-    // which is a different statement from "no hole was reported" and therefore a different cell.
-    int tgHoles = -1;
-    // Apotheosis (M4): curl's breakdown of the main resource of this navigation
-    // (WebCorePortNetTiming, WebKit CurlRequest::didReceiveHeader). Milliseconds since
-    // the transfer started; net_connect is the TCP handshake only, net_tls the TLS one,
-    // net_ttfb the whole wait until the first response byte. -1 = never reported.
-    // Chasing the sporadic 14-22 s "first contact" stalls seen on the Lumia over Wi-Fi.
-    double netDns = -1, netConnect = -1, netTls = -1, netTtfb = -1;
-    int httpVer = -1;         // 10 / 11 / 20 / 30; 0 = curl could not tell
-    // Apotheosis (threaded raster): tile replays still running on the worker pool when
-    // this operation's last composite finished. 0 with threaded raster on = the pool kept up;
-    // -1 = no composite happened (or the feature is off), i.e. an empty CSV cell.
-    int rasterPending = -1;
-    // Apotheosis (threaded raster): raster_done = replays that finished since the last
-    // composite and are therefore owed a present (edge-triggered, wkWinUWPTexmapTakeFinishedRasterTiles).
-    // The other three are running totals since process start: replays posted, replays cancelled
-    // before a worker picked them up, and times the engine thread had to BLOCK on a replay. The
-    // last one is the one to watch: it must stay near zero, otherwise off-thread raster is worse
-    // than synchronous raster.
-    int rasterDone = -1, rasterPosted = -1, rasterCancelled = -1, rasterBlocked = -1;
-    // Apotheosis (2026-09-06): raster_deferred = finished replays the engine's per-pass upload
-    // budget moved to a later frame (edge-triggered, wkWinUWPTexmapTakeDeferredUploads). It is the
-    // price side of the ms_backing improvement: a row with a low ms_backing and a high
-    // raster_deferred means the burst was spread, a row where it never falls back to zero means
-    // the budget is too small for what the page produces.
-    int rasterDeferred = -1;
-    // Apotheosis (event-driven present): wake-ups fired to the harness since the previous tick.
-    // 0 on an idle page (the loop is asleep, only the 1 s fallback tick runs), ~1 per frame on an
-    // animating one; a number much larger than 1 means the arming atomic stopped collapsing bursts.
-    // -1 = the operation was not a tick (only WebCoreLiveTick reads and resets the counter).
-    int wakes = -1;
-    // Apotheosis (M4 load timeline): milestones of one navigation, in ms since the provisional
-    // load started (perfSinceNavStart); -1 = never reached -> empty CSV cell. t_commit and t_dcl
-    // get no fields of their own: the CSV prints netCommit and domReady in those columns.
-    //   t_firstbyte  main-resource response headers (WebCorePortNetTiming, curl didReceiveHeader)
-    //   t_firstpaint DidFirstVisuallyNonEmptyLayout  (dispatchDidReachLayoutMilestone)
-    //   t_load       load event                      (dispatchDidFinishLoad)
-    //   t_settle     pumpLoop returned               (buildSession: the driver calls it done)
-    double tFirstByte = -1, tFirstPaint = -1, tLoad = -1, tSettle = -1;
-    // Cumulative at t_load: <script> elements in the document, subresources completed.
-    int nScripts = -1, nSubres = -1;
-    // Apotheosis (M4 load waterfall): subresource network aggregate of this navigation; see the
-    // net_sub_* block in kPerfHeader. -1 = not a nav row / nothing reported.
-    int netSubN = -1, netSubConn = -1, netSubH1 = -1;
-    double netSubTtfb = -1, netSubLast = -1;
-    char settleWhy[16] = { 0 };   // pumpLoop's stop reason, "" on non-nav rows
-    // Apotheosis (M4 load): engine-thread accounting of the pump; see kPerfHeader.
-    double msTickCb = -1, msOffPump = -1;
-    int pumpTicks = -1;
-    // Apotheosis (M4 load, 2026-09-07): the ms_offpump split; see kPerfHeader and
-    // wtf/ApoLoadPhase.h. -1 = not a nav row.
-    double offJs = -1, offParse = -1, offStyle = -1, offDecode = -1, offTimer = -1,
-           offDispatch = -1, offOther = -1;
-    int offDispatchN = -1;
-    // Apotheosis (M4 load, 2026-09-07): pass counts over the same window as the buckets above;
-    // see kPerfHeader and wtf/ApoLoadPhase.h. -1 = not a nav row.
-    int styleN = -1, layoutN = -1, timerN = -1;
-};
-
-static constexpr int kPerfRingSize = 256;
-static PerfRow g_perfRing[kPerfRingSize];
-static int g_perfRows = 0;
-static unsigned g_perfSeq = 0;
 
 static PerfRow g_perfCur;                 // operation currently being measured
 static bool g_perfInOp = false;
@@ -1831,7 +1704,7 @@ static MonotonicTime g_perfNavT0;         // first provisional load start of the
 static bool g_perfNavT0Set = false;
 static int g_perfPumpTicks = 0;           // pumpLoop settle ticks of the current operation
 // Apotheosis (M4 load, 2026-09-07): which pumpLoop rule ended the navigation - see the
-// settle_why column in kPerfHeader. Written by pumpLoop (perf-independent, it is also the
+// settle_why column in the perf CSV header. Written by pumpLoop (perf-independent, it is also the
 // cheapest breadcrumb when a load feels stuck), read by perfEnd.
 static char g_settleWhy[16] = { 0 };
 // Perf-independent "this navigation has painted something readable" flag, set from
@@ -1861,8 +1734,8 @@ struct PerfPhase {
     double* slot;
     MonotonicTime t;
     explicit PerfPhase(double* s)
-        : slot(g_perfOn ? s : nullptr)
-        , t(g_perfOn ? MonotonicTime::now() : MonotonicTime())
+        : slot(g_perfLog.enabled() ? s : nullptr)
+        , t(g_perfLog.enabled() ? MonotonicTime::now() : MonotonicTime())
     {
     }
     ~PerfPhase()
@@ -1874,158 +1747,48 @@ struct PerfPhase {
     }
 };
 
+// Apotheosis: logs must never retain userinfo, query strings, or fragments.
+// Keep only the host (and optional port) so diagnostics remain useful without
+// leaking credentials or tokens from the requested URL.
+static void copyUrlHost(char* out, size_t outLen, const char* url)
+{
+    if (!out || !outLen)
+        return;
+    out[0] = '\0';
+    if (!url || !*url)
+        return;
+    const char* p = std::strstr(url, "://");
+    p = p ? p + 3 : url;
+    const char* at = nullptr;
+    size_t n = 0;
+    for (const char* q = p; *q && *q != '/' && *q != '?' && *q != '#'; ++q) {
+        if (*q == '@')
+            at = q + 1;         // strip any userinfo
+        ++n;
+    }
+    if (at) {
+        n -= static_cast<size_t>(at - p);
+        p = at;
+    }
+    if (n > outLen - 1)
+        n = outLen - 1;
+    std::memcpy(out, p, n);
+    out[n] = '\0';
+}
+
 // CSV-safe copy: URLs carry commas/quotes and a row must stay one physical line.
 static void perfSetUrl(const char* url)
 {
-    g_perfCur.url[0] = '\0';
-    if (!url)
-        return;
-    size_t n = 0;
-    for (; url[n] && n + 1 < sizeof g_perfCur.url; ++n) {
-        const char c = url[n];
-        g_perfCur.url[n] = (c == ',' || c == '"' || c == '\r' || c == '\n') ? '_' : c;
-    }
-    g_perfCur.url[n] = '\0';
+    copyUrlHost(g_perfCur.url, sizeof g_perfCur.url, url);
 }
 
-static void perfFmtD(char* buf, size_t cap, double v)
-{
-    if (v < 0) {
-        buf[0] = '\0';
-        return;
-    }
-    std::snprintf(buf, cap, "%.2f", v);
-}
-
-static void perfFmtI(char* buf, size_t cap, int v)
-{
-    if (v < 0) {
-        buf[0] = '\0';
-        return;
-    }
-    std::snprintf(buf, cap, "%d", v);
-}
-
-// Drain the ring to disk. Single open/append/close (App-Container-safe, the same
-// shape PortNetworkStorageSession uses for its cookie diag).
-// Apotheosis: the crash legs above call this so the rows leading up to an abort are not
-// lost with the process. There is no lock to deadlock on, but the crash may well *be*
-// inside this function (a fopen/fprintf on an exhausted heap), so entry is gated by an
-// atomic try-flag: a flush already in flight is never re-entered, we simply skip it.
+// The CSV writer/ring lives in PortPerfLog.cpp so its lifecycle is host-testable.
+// Keep the crash-leg try-flag here: a flush already in flight is never re-entered.
 static std::atomic<int> g_perfFlushBusy { 0 };
 
 static void perfFlushLocked()
 {
-    if (!g_perfOn || g_perfPath.empty() || !g_perfRows)
-        return;
-    FILE* fp = nullptr;
-    if (fopen_s(&fp, g_perfPath.c_str(), "ab") != 0 || !fp) {
-        g_perfRows = 0;   // an unwritable path must not make the ring grow forever
-        return;
-    }
-    if (!g_perfHeaderDone) {
-        std::fputs(kPerfHeader, fp);
-        g_perfHeaderDone = true;
-    }
-    for (int i = 0; i < g_perfRows; ++i) {
-        const PerfRow& r = g_perfRing[i];
-        const double vals[12] = { r.total, r.netCommit, r.netLoad, r.settle, r.styleLayout,
-                                  r.renderUpdate, r.flush, r.backing, r.paint, r.readback,
-                                  r.swap, r.blit };
-        char d[12][16];
-        for (int k = 0; k < 12; ++k)
-            perfFmtD(d[k], sizeof d[k], vals[k]);
-        const int ints[4] = { r.frames, r.subStarted, r.subOk, r.subFail };
-        char n[4][12];
-        for (int k = 0; k < 4; ++k)
-            perfFmtI(n[k], sizeof n[k], ints[k]);
-        char df[12], dp[12];
-        perfFmtI(df, sizeof df, r.dirtyFull);
-        perfFmtI(dp, sizeof dp, r.dirtyPartial);
-        // M4: network breakdown of the main resource (empty cells when never reported).
-        const double netVals[4] = { r.netDns, r.netConnect, r.netTls, r.netTtfb };
-        char nt[4][16];
-        for (int k = 0; k < 4; ++k)
-            perfFmtD(nt[k], sizeof nt[k], netVals[k]);
-        char hv[12];
-        perfFmtI(hv, sizeof hv, r.httpVer);
-        const int rasterVals[5] = { r.rasterPending, r.rasterDone, r.rasterPosted,
-                                    r.rasterCancelled, r.rasterBlocked };
-        char rs[5][12];
-        for (int k = 0; k < 5; ++k)
-            perfFmtI(rs[k], sizeof rs[k], rasterVals[k]);
-        char wk[12];
-        perfFmtI(wk, sizeof wk, r.wakes);
-        // M4 load timeline (t_commit = netCommit, t_dcl = domReady - no second copy is kept).
-        const double tlVals[6] = { r.tFirstByte, r.netCommit, r.domReady, r.tFirstPaint,
-                                   r.tLoad, r.tSettle };
-        char tl[6][16];
-        for (int k = 0; k < 6; ++k)
-            perfFmtD(tl[k], sizeof tl[k], tlVals[k]);
-        char nsc[12], nsr[12];
-        perfFmtI(nsc, sizeof nsc, r.nScripts);
-        perfFmtI(nsr, sizeof nsr, r.nSubres);
-        char rdf[12];
-        perfFmtI(rdf, sizeof rdf, r.rasterDeferred);
-        // M4 load waterfall: subresource network aggregate (nav rows only).
-        const int subInts[3] = { r.netSubN, r.netSubConn, r.netSubH1 };
-        char sb[3][12];
-        for (int k = 0; k < 3; ++k)
-            perfFmtI(sb[k], sizeof sb[k], subInts[k]);
-        char sbt[16], sbl[16];
-        perfFmtD(sbt, sizeof sbt, r.netSubTtfb);
-        perfFmtD(sbl, sizeof sbl, r.netSubLast);
-        // M4 load: engine-thread accounting of the pump.
-        char tcb[16], offp[16], pt[12];
-        perfFmtD(tcb, sizeof tcb, r.msTickCb);
-        perfFmtD(offp, sizeof offp, r.msOffPump);
-        perfFmtI(pt, sizeof pt, r.pumpTicks);
-        // M4 load C2.1: the ms_offpump split (empty cells on non-nav rows).
-        const double offVals[7] = { r.offJs, r.offParse, r.offStyle, r.offDecode, r.offTimer,
-                                    r.offDispatch, r.offOther };
-        char of[7][16];
-        for (int k = 0; k < 7; ++k)
-            perfFmtD(of[k], sizeof of[k], offVals[k]);
-        char ofn[12];
-        perfFmtI(ofn, sizeof ofn, r.offDispatchN);
-        // M4 load C2.10: style / layout / DOM timer pass counts.
-        const int passInts[3] = { r.styleN, r.layoutN, r.timerN };
-        char pc[3][12];
-        for (int k = 0; k < 3; ++k)
-            perfFmtI(pc[k], sizeof pc[k], passInts[k]);
-        // Apotheosis (2026-09-08, docs/TILEGRID-DESIGN.md section 3): dirty_src, appended at the
-        // very end - see the comment on the column in kPerfHeader. -1 on dirtySrcNeedsDisplay means
-        // no composite happened this operation, same convention as dirtyFull/dirtyPartial -> empty
-        // cell rather than "0/0/0/0/0/0", which would misleadingly claim a composite ran clean.
-        char ds[48];
-        if (r.dirtySrcNeedsDisplay < 0)
-            ds[0] = '\0';
-        else
-            std::snprintf(ds, sizeof ds, "%d/%d/%d/%d/%d/%d",
-                r.dirtySrcNeedsDisplay, r.dirtySrcStoreCreated, r.dirtySrcSizeChange,
-                r.dirtySrcScaleChange, r.dirtySrcSetNeedsDisplay,
-                r.dirtySrcForceDirty > 0 ? 1 : 0);
-        // Apotheosis (2026-09-08, docs/TILEGRID-DESIGN.md section 3): tg_holes, after it. Same
-        // convention: -1 (this operation never composited) -> empty
-        // cell, so a 0 always means "the grid ran and saw no hole".
-        char tgh[12];
-        perfFmtI(tgh, sizeof tgh, r.tgHoles);
-        std::fprintf(fp, "%u,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%d,%d,%d,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
-                         "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,"
-                         "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n",
-            r.seq, r.kind, r.url,
-            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11],
-            n[0], n[1], n[2], n[3], r.gpu, r.dfg, r.w, r.h, df, dp,
-            nt[0], nt[1], nt[2], nt[3], hv,
-            rs[0], rs[1], rs[2], rs[3], rs[4], wk,
-            tl[0], tl[1], tl[2], tl[3], tl[4], tl[5], nsc, nsr, rdf,
-            sb[0], sb[1], sb[2], sbt, sbl, r.settleWhy,
-            tcb, offp, pt,
-            of[0], of[1], of[2], of[3], of[4], of[5], ofn, of[6],
-            pc[0], pc[1], pc[2], ds, tgh);
-    }
-    std::fclose(fp);
-    g_perfRows = 0;
+    g_perfLog.flush();
 }
 
 static void perfFlush()
@@ -2256,7 +2019,7 @@ static void perfWriteStageZoomTrace()
 
 static void perfBegin(const char* kind, const char* url, int w, int h)
 {
-    if (!g_perfOn)
+    if (!g_perfLog.enabled())
         return;
     g_perfCur = PerfRow{};
     std::snprintf(g_perfCur.kind, sizeof g_perfCur.kind, "%s", kind ? kind : "?");
@@ -2275,11 +2038,10 @@ static void perfBegin(const char* kind, const char* url, int w, int h)
 
 static void perfEnd()
 {
-    if (!g_perfOn || !g_perfInOp)
+    if (!g_perfLog.enabled() || !g_perfInOp)
         return;
     g_perfInOp = false;
     g_perfCur.total = (MonotonicTime::now() - g_perfOpStart).milliseconds();
-    g_perfCur.seq = ++g_perfSeq;
     if (!g_perfCur.url[0])
         perfSetUrl(g_lastUrl);
     // ms_net_load: the load event when it fired, else DOM ready — redirect chains
@@ -2334,12 +2096,11 @@ static void perfEnd()
     // Apotheosis (2026-09-07): ... and the engine's zoom trace on any operation - see
     // perfWriteStageZoomTrace(); it is a no-op unless a pinch happened a few frames ago.
     perfWriteStageZoomTrace();
-    if (g_perfRows < kPerfRingSize)
-        g_perfRing[g_perfRows++] = g_perfCur;
+    g_perfLog.append(g_perfCur);
     // Flush on nav completion, and every 32 rows so a crash mid-session (seen
     // on a news site) does not take the whole ring with it - still one file open per
     // ~6 s of ticks, not per frame.
-    if (g_perfOpIsNav || g_perfRows >= 32)
+    if (g_perfOpIsNav || g_perfLog.bufferedRows() >= 32)
         perfFlush();
 }
 
@@ -2361,7 +2122,7 @@ static double perfSinceNavStart()
 // is left between it and ms_total is the final layout, link extraction and first paint.
 static void perfMarkNavSettled()
 {
-    if (!g_perfOn || !g_perfInOp || !g_perfOpIsNav || g_perfCur.tSettle >= 0)
+    if (!g_perfLog.enabled() || !g_perfInOp || !g_perfOpIsNav || g_perfCur.tSettle >= 0)
         return;
     g_perfCur.tSettle = perfSinceNavStart();
 }
@@ -2379,7 +2140,7 @@ void perfNavStart()
     g_navSawFirstPaint.store(0, std::memory_order_release);   // M4 load: per navigation
     g_navLoadEventSec.store(0, std::memory_order_relaxed);    // M4 load: pumpLoop's cap anchors
     g_navDomReadySec.store(0, std::memory_order_relaxed);
-    if (!g_perfOn || !g_perfInOp || g_perfNavT0Set)
+    if (!g_perfLog.enabled() || !g_perfInOp || g_perfNavT0Set)
         return;
     g_perfNavT0 = MonotonicTime::now();
     g_perfNavT0Set = true;
@@ -2391,7 +2152,7 @@ void perfNavCommit()
     // path needs it to decide timeout vs. "committed, just no load event".
     if (g_session)
         g_session->load.committed = true;
-    if (!g_perfOn || !g_perfInOp || g_perfCur.netCommit >= 0)
+    if (!g_perfLog.enabled() || !g_perfInOp || g_perfCur.netCommit >= 0)
         return;
     g_perfCur.netCommit = perfSinceNavStart();
 }
@@ -2401,7 +2162,7 @@ void perfNavDocumentReady()
     // Apotheosis (M4 load): perf-independent - pumpLoop's cap-dcl deadline is counted from here.
     if (!g_navDomReadySec.load(std::memory_order_relaxed))
         g_navDomReadySec.store(monotonicSeconds(), std::memory_order_relaxed);
-    if (!g_perfOn || !g_perfInOp || g_perfCur.domReady >= 0)
+    if (!g_perfLog.enabled() || !g_perfInOp || g_perfCur.domReady >= 0)
         return;
     g_perfCur.domReady = perfSinceNavStart();
 }
@@ -2412,7 +2173,7 @@ void perfNavLoadEvent()
     // Apotheosis (M4 load): perf-independent - pumpLoop's cap-load deadline is counted from here.
     if (!g_navLoadEventSec.load(std::memory_order_relaxed))
         g_navLoadEventSec.store(monotonicSeconds(), std::memory_order_relaxed);
-    if (!g_perfOn || !g_perfInOp || g_perfCur.netLoad >= 0)
+    if (!g_perfLog.enabled() || !g_perfInOp || g_perfCur.netLoad >= 0)
         return;
     g_perfCur.netLoad = perfSinceNavStart();
     // M4 load timeline: t_load, plus the subresource count reached by the load event.
@@ -2436,7 +2197,7 @@ void perfNavVisuallyNonEmpty()
     }
     // Apotheosis (M4 load): perf-independent, pumpLoop's pre-load cap is keyed on it.
     g_navSawFirstPaint.store(1, std::memory_order_release);
-    if (!g_perfOn || !g_perfInOp || g_perfCur.tFirstPaint >= 0)
+    if (!g_perfLog.enabled() || !g_perfInOp || g_perfCur.tFirstPaint >= 0)
         return;
     g_perfCur.tFirstPaint = perfSinceNavStart();
 }
@@ -2460,7 +2221,7 @@ void perfNavVisuallyNonEmpty()
 extern "C" void WebCorePortNetTiming(int isMainResource, double dnsMs, double connectMs,
     double tlsMs, double ttfbMs, int httpVersion, const char* url)
 {
-    if (!g_perfOn || !g_perfInOp || !g_perfOpIsNav)
+    if (!g_perfLog.enabled() || !g_perfInOp || !g_perfOpIsNav)
         return;
     if (!isMainResource) {
         netSubAdd(dnsMs, connectMs, tlsMs, ttfbMs, httpVersion, url);
@@ -2484,7 +2245,7 @@ extern "C" void WebCorePortNetTiming(int isMainResource, double dnsMs, double co
 // Apotheosis: buffered mirror of PortChromeClient::addMessageToConsole() to disk — the JS-console
 // analogue of the perf/crash logs above, reachable without a debugger attached to a headless
 // ARM32 App Container. Same opt-in family as perf.txt/imedebug.txt (see WebCoreSetPerfLogPath):
-// on when perf logging is on (g_perfOn, reused rather than adding a second harness->driver
+// on when perf logging is on (PerfLog::enabled(), reused rather than adding a second harness->driver
 // setter) OR when LocalState\console.txt already exists, so a tester who wants console output
 // without perf can just drop an empty file. The path is derived once, in WebCoreSetCrashLogPath,
 // from the crash log's own directory — crash logging is always armed (not opt-in), so its path is
@@ -2501,7 +2262,7 @@ static bool g_consoleFileExisted = false;   // opt-in probe result, computed onc
 
 static bool consoleLoggingEnabled()
 {
-    return g_consolePathReady && (g_perfOn || g_consoleFileExisted);
+    return g_consolePathReady && (g_perfLog.enabled() || g_consoleFileExisted);
 }
 
 static constexpr int kConsoleRingSize = 16;
@@ -2681,7 +2442,7 @@ static bool apoHasRenderAffectingLoads(WebCore::LocalFrame& frame, bool afterLoa
 // genuine reason to keep waiting and would argue for raising the cap instead of lowering it.
 static void perfWriteStagePending(WebCore::LocalFrame& frame, const char* why, bool afterLoadEvent)
 {
-    if (!g_perfOn || g_stagePath.empty())
+    if (!g_perfLog.enabled() || g_stagePath.empty())
         return;
     RefPtr<WebCore::Document> doc = frame.document();
     if (!doc)
@@ -2764,7 +2525,9 @@ static void loadTimerThrottleSet(WebCore::Page* page, bool on)
 //    内部再收紧到 20 tick(1s)并只要 300ms 静默即停 —— 见下方 quietNeeded/capTicks。
 //  pageForRendering: 非空则每 tick 调 isolatedUpdateRendering 驱动 rAF/IntersectionObserver(懒加载/SPA 必需)。
 static void pumpLoop(WebCore::LocalFrame& frame, const bool* mainDone, bool allowEarlyStopWithoutNav,
-                     int settleCapTicks, double watchdogSeconds, WebCore::Page* pageForRendering)
+                     int settleCapTicks, double watchdogSeconds, WebCore::Page* pageForRendering,
+                     WebCoreLoadCancellationCheck shouldCancel = nullptr, void* cancellationContext = nullptr,
+                     const WebCorePort::LoadingFrameLoaderClient* resourceTransfer = nullptr)
 {
     using namespace WebCore;
     // Apotheosis (M4 load): the ms_offpump split is accounted only while a
@@ -2772,7 +2535,7 @@ static void pumpLoop(WebCore::LocalFrame& frame, const bool* mainDone, bool allo
     // than cleared, because isolatedUpdateRendering() can reach a nested pump. See
     // wtf/ApoLoadPhase.h; with perf logging off this stays false and every scope is a branch.
     const bool apoPhaseWasOn = WTF::g_apoPhaseEnabled;
-    WTF::g_apoPhaseEnabled = g_perfOn;
+    WTF::g_apoPhaseEnabled = g_perfLog.enabled();
     bool stopped = false;
     // Apotheosis (M4 load, 2026-09-07): every stop takes a reason, recorded in g_settleWhy and
     // printed as why= in the stage.txt timeline / settle_why in perf.csv. A stop on one of the
@@ -2799,13 +2562,21 @@ static void pumpLoop(WebCore::LocalFrame& frame, const bool* mainDone, bool allo
     // and the tick counts stay only as the secondary guard they always were.
     MonotonicTime navDoneAt;      // the load event (fallback: first tick that saw it)
     MonotonicTime domReadyAt;     // DOMContentLoaded (fallback: first tick that saw it)
-    // Apotheosis (M4 load, 2026-09-07): ms_tick_cb / ms_offpump accounting - see kPerfHeader.
+    // Apotheosis (M4 load, 2026-09-07): ms_tick_cb / ms_offpump accounting - see the CSV header.
     MonotonicTime lastTickStart;
     double cbTotalAtLastTick = 0;
     bool timerThrottleArmed = false;   // Apotheosis (M4 load C2.9): see loadTimerThrottleSet()
     RefPtr<LocalFrame> frameRef = &frame;
     RunLoop::Timer settle(Ref { RunLoop::currentSingleton() }, "WebCorePort.pump.settle"_s,
-        WTF::Function<void()> { [&stopLoop, &settleTicks, &quietTicks, &navDoneAt, &domReadyAt, &lastTickStart, &cbTotalAtLastTick, &timerThrottleArmed, frameRef, mainDone, allowEarlyStopWithoutNav, settleCapTicks, pageForRendering] {
+        WTF::Function<void()> { [&stopLoop, &settleTicks, &quietTicks, &navDoneAt, &domReadyAt, &lastTickStart, &cbTotalAtLastTick, &timerThrottleArmed, frameRef, mainDone, allowEarlyStopWithoutNav, settleCapTicks, pageForRendering, shouldCancel, cancellationContext, resourceTransfer] {
+            if (resourceTransfer && resourceTransfer->responseHandedOff()) {
+                stopLoop("content-handoff");
+                return;
+            }
+            if (shouldCancel && shouldCancel(cancellationContext)) {
+                stopLoop("cancelled");
+                return;
+            }
             // Apotheosis (M4 load C2.1): this callback is already measured as ms_tick_cb.
             // Opening the Pump scope keeps the RunLoop Timer scope that contains it from
             // charging itself our work, so the buckets describe the *other* run-loop work only.
@@ -2814,7 +2585,7 @@ static void pumpLoop(WebCore::LocalFrame& frame, const bool* mainDone, bool allo
             // ms_tick_cb on every exit path; the block below turns the spacing between two
             // callbacks into ms_offpump = run-loop work that was not ours.
             PerfPhase perfTickCb(&g_perfCur.msTickCb);
-            if (g_perfOn) {
+            if (g_perfLog.enabled()) {
                 const MonotonicTime tickStart = MonotonicTime::now();
                 const double cbTotal = g_perfCur.msTickCb < 0 ? 0.0 : g_perfCur.msTickCb;
                 if (lastTickStart) {
@@ -3143,7 +2914,7 @@ static void gpuPrepare(WebCore::LocalFrameView& view, WebCore::GraphicsLayerText
             // Apotheosis (M4): how many layers were repainted in full vs. by dirty rect (accumulates per op).
             unsigned full = 0, partial = 0;
             WebCore::wkWinUWPTexmapDirtyStats(full, partial);
-            if (g_perfOn) {
+            if (g_perfLog.enabled()) {
                 if (g_perfCur.dirtyFull < 0) { g_perfCur.dirtyFull = 0; g_perfCur.dirtyPartial = 0; }
                 g_perfCur.dirtyFull += static_cast<int>(full);
                 g_perfCur.dirtyPartial += static_cast<int>(partial);
@@ -3160,7 +2931,7 @@ static void gpuPrepare(WebCore::LocalFrameView& view, WebCore::GraphicsLayerText
             // one force-dirtied composite in the operation is enough to answer "did it happen".
             unsigned nd = 0, sc = 0, sz = 0, scl = 0, snd = 0;
             WebCore::wkWinUWPTexmapDirtySrcStats(nd, sc, sz, scl, snd);
-            if (g_perfOn) {
+            if (g_perfLog.enabled()) {
                 if (g_perfCur.dirtySrcNeedsDisplay < 0) {
                     g_perfCur.dirtySrcNeedsDisplay = 0;
                     g_perfCur.dirtySrcStoreCreated = 0;
@@ -3259,13 +3030,11 @@ static void gpuPaintTree(WebCore::GraphicsLayerTextureMapper& glRoot)
     glRoot.layer().paint(*g_textureMapper);
 }
 
-// 直呈现:把图层树合成进默认帧缓冲(GpuInit 绑的窗口表面)并 eglSwapBuffers。返回 kOK / 负错误码。
-static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::GraphicsLayer& root)
+// Apotheosis: paint the direct-present frame. The portable present runner owns
+// makeContextCurrent, the post-paint GL check, and the checked swapBuffers call.
+static void gpuPresentPaint(WebCore::LocalFrameView& view, int w, int h, WebCore::GraphicsLayer& root)
 {
     using namespace WebCore;
-    if (!g_glContext || !g_textureMapper)
-        return kErrNoView;
-    g_glContext->makeContextCurrent();
     auto& glRoot = static_cast<GraphicsLayerTextureMapper&>(root);
     gpuPrepare(view, glRoot);
 
@@ -3294,7 +3063,7 @@ static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::Grap
     // store never adds to it, so with the switch off this is a read of a zero.
     {
         const unsigned holes = wkWinUWPTexmapVisibleHoles();
-        if (g_perfOn) {
+        if (g_perfLog.enabled()) {
             if (g_perfCur.tgHoles < 0)
                 g_perfCur.tgHoles = 0;
             g_perfCur.tgHoles += static_cast<int>(holes);
@@ -3359,11 +3128,58 @@ static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::Grap
             }
         }
     }
+}
+
+struct DriverGlContext {
+    GLContext* context;
+    unsigned glError() { return static_cast<unsigned>(::glGetError()); }
+    bool makeContextCurrent() { return context->makeContextCurrent(); }
+    bool swapBuffers()
     {
-        PerfPhase perfSwap(&g_perfCur.swap);        // M4: eglSwapBuffers → SwapChainPanel
-        g_glContext->swapBuffers();
+        // ANGLE's GLContext::swapBuffers() returns void on this port. The
+        // post-swap glGetError() in runGpuPresent is the checked failure signal.
+        context->swapBuffers();
+        return true;
     }
-    return kOK;
+};
+
+// 直呈现:把图层树合成进默认帧缓冲(GpuInit 绑的窗口表面)并 eglSwapBuffers。返回 kOK / 负错误码。
+static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::GraphicsLayer& root)
+{
+    using namespace WebCore;
+    if (!g_glContext || !g_textureMapper)
+        return kErrNoView;
+    DriverGlContext gl { g_glContext };
+    const GpuPresentResult result = runGpuPresent(g_gpuPresentFallback, gl, [&] {
+        gpuPresentPaint(view, w, h, root);
+    });
+    if (result.path != WEBCORE_PAINT_PATH_GPU_PRESENT) {
+        jitStageNote("gpu-present-fallback: software latched until context recovery");
+        g_gpuActive = false;
+        WebCorePort::setCompositingPathActive(false);
+    }
+    return result.status;
+}
+
+static int paintToRGBASoftware(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut);
+
+// Paint a direct-present frame and, on failure, fill the caller's RGBA buffer in
+// the same engine-thread call. A failed swap is never reported as a GPU success.
+static GpuPresentResult gpuPresentOrSoftware(WebCore::LocalFrameView& view, int w, int h,
+                                              WebCore::GraphicsLayer& root, uint8_t* outRGBA,
+                                              int& nonWhiteOut)
+{
+    DriverGlContext gl { g_glContext };
+    GpuPresentResult result = presentWithSoftwareFallback(
+        g_gpuPresentFallback, gl,
+        [&] { gpuPresentPaint(view, w, h, root); },
+        [&] { return paintToRGBASoftware(view, w, h, outRGBA, nonWhiteOut); });
+    if (result.path != WEBCORE_PAINT_PATH_GPU_PRESENT) {
+        jitStageNote("gpu-present-fallback: software latched until context recovery");
+        g_gpuActive = false;
+        WebCorePort::setCompositingPathActive(false);
+    }
+    return result;
 }
 
 // Apotheosis (threaded raster): call right after a composite. A replay that
@@ -3399,7 +3215,7 @@ static void notePendingRasterTiles()
     const unsigned pending = WebCore::wkWinUWPTexmapPendingRasterTiles();
     const unsigned finished = WebCore::wkWinUWPTexmapTakeFinishedRasterTiles();
     const unsigned deferred = WebCore::wkWinUWPTexmapTakeDeferredUploads();
-    if (g_perfOn) {
+    if (g_perfLog.enabled()) {
         g_perfCur.rasterPending = static_cast<int>(pending);
         g_perfCur.rasterDone = static_cast<int>(finished);
         g_perfCur.rasterDeferred = static_cast<int>(deferred);
@@ -3441,36 +3257,10 @@ static void rasterCompletedOnWorker()
 
 // view->paint → Cairo ARGB32 → 调用方 RGBA8888 缓冲(B<->R 交换 + 去预乘)。统计非白像素数。
 // 同时供一次性 WebCoreLoadUrl 与会话各入口复用(单一绘制实现)。
-static int paintToRGBA(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut)
+static int paintToRGBASoftware(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut)
 {
     using namespace WebCore;
     nonWhiteOut = 0;
-
-    // M2:GPU 已起且本次绘制的正是当前会话的 view(其图层树已建)→ 经 TextureMapper 合成 + 离屏 readback
-    //   出像素,替代下面的 cairo 软件绘制。任一前提不满足(主页/一次性渲染无 session/无图层树)或合成失败
-    //   → 落回 cairo(软件兜底,零回归)。view 匹配检查防止用旧会话图层树画无关 view。
-    if (g_gpuActive && g_textureMapper && g_session && g_session->chrome
-        && g_session->mainFrame && g_session->mainFrame->view() == &view) {
-        if (WebCore::GraphicsLayer* root = g_session->chrome->rootLayer()) {
-            // 直呈现模式(GpuInit 收到窗口表面):合成直接 swapBuffers 到可见 SwapChainPanel,省掉 readback+blit
-            //   两次 3MB 拷贝(冲 60fps)。outRGBA 不填(调用方据 g_directPresent 跳过 BlitToBitmap)。
-            if (g_gpuPresentMode) {
-                if (gpuPresent(view, w, h, *root) == kOK) {
-                    // 直呈现没有像素可算哈希 → 用"引擎请求过重绘(triggerRenderingUpdate)/合成动画在跑"当帧
-                    // 变化信号混进哈希。否则 g_lastFrameHash 恒不变:实时循环 ~8s 误判静止停帧(GPU 模式下
-                    // 动画冻结),ForwardClickToEngine 的 changed 检测也恒 false(模态关闭被误判成死点击 →
-                    // 链接表兜底误导航)。takeNeedsPresent 此前无人消费,在此消费正好。
-                    if (g_session->chrome->takeNeedsPresent() || g_gpuAnimating)
-                        ++g_lastFrameHash;
-                    notePendingRasterTiles();   // after takeNeedsPresent(), so it is not consumed again
-                    return kOK;
-                }
-            } else if (gpuCompositeReadback(view, w, h, *root, outRGBA, nonWhiteOut) == kOK) {
-                notePendingRasterTiles();
-                return kOK;
-            }
-        }
-    }
 
     // 走到这=本帧不经 GPU 合成(GPU 未起/无图层树/合成失败)。滚动快路径标志只对"紧接着的那次 GPU 合成"
     // 有意义,这里必须清掉,否则残留到下一次真 GPU 合成(如点击后)会错误跳过 forceDirtyTree → 停留旧内容。
@@ -3550,6 +3340,48 @@ static int paintToRGBA(WebCore::LocalFrameView& view, int w, int h, uint8_t* out
     nonWhiteOut = nonWhite;
     g_lastFrameHash = hash;
     return kOK;
+}
+
+static int paintToRGBA(WebCore::LocalFrameView& view, int w, int h, uint8_t* outRGBA, int& nonWhiteOut)
+{
+    using namespace WebCore;
+    g_lastPaintPath = WEBCORE_PAINT_PATH_NONE;
+
+    // A successful GPU init still has to prove that this frame can make its
+    // context current and swap. On failure the checked result latches software
+    // mode and the SAME call fills rgba, so the host never queues a second frame
+    // merely to recover the pixels the failed present did not publish.
+    if (g_gpuActive && g_gpuPresentMode && g_textureMapper && g_session && g_session->chrome
+        && g_session->mainFrame && g_session->mainFrame->view() == &view) {
+        if (WebCore::GraphicsLayer* root = g_session->chrome->rootLayer()) {
+            const GpuPresentResult result = gpuPresentOrSoftware(view, w, h, *root, outRGBA, nonWhiteOut);
+            g_lastPaintPath = result.path;
+            if (result.path == WEBCORE_PAINT_PATH_GPU_PRESENT) {
+                // Direct present has no pixels to hash. Keep the existing
+                // invalidation/animation signal so the live loop does not idle.
+                if (g_session->chrome->takeNeedsPresent() || g_gpuAnimating)
+                    ++g_lastFrameHash;
+                notePendingRasterTiles();
+            }
+            return result.status;
+        }
+    }
+
+    // Offscreen readback remains a GPU paint path, but is not a screen present.
+    if (g_gpuActive && !g_gpuPresentMode && g_textureMapper && g_session && g_session->chrome
+        && g_session->mainFrame && g_session->mainFrame->view() == &view) {
+        if (WebCore::GraphicsLayer* root = g_session->chrome->rootLayer()) {
+            if (gpuCompositeReadback(view, w, h, *root, outRGBA, nonWhiteOut) == kOK) {
+                notePendingRasterTiles();
+                g_lastPaintPath = WEBCORE_PAINT_PATH_GPU_READBACK;
+                return kOK;
+            }
+        }
+    }
+
+    const int status = paintToRGBASoftware(view, w, h, outRGBA, nonWhiteOut);
+    g_lastPaintPath = status == kOK ? WEBCORE_PAINT_PATH_SOFTWARE : WEBCORE_PAINT_PATH_NONE;
+    return status;
 }
 
 static int evalJS(WebCore::LocalFrame& frame, const char* script, char* out, int len);   // defined below; the diag probes use it
@@ -3756,7 +3588,8 @@ static int evalJS(WebCore::LocalFrame& frame, const char* script, char* out, int
 // SPA 模块求值探针:对 <script type=module> 站点,动态 import 入口模块(已求值则复用结果/错误;
 // 未求值则此刻触发求值,可能顺带挂载 React)。pump 让 import promise 求值,再读回结果到 g_spaProbe。
 // 返回后 frame/view/document 可能因挂载而变,调用方需重取。
-static void probeSpaModule(WebCore::Page& page, WebCore::LocalFrame& frame)
+static void probeSpaModule(WebCore::Page& page, WebCore::LocalFrame& frame,
+                           WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
 {
     using namespace WebCore;
     char kick[80] = "";
@@ -3772,7 +3605,9 @@ static void probeSpaModule(WebCore::Page& page, WebCore::LocalFrame& frame)
         return;
     }
     // 动态 import 异步,需 pump 微任务/事件循环让其求值(最多 ~4s)。
-    pumpLoop(frame, nullptr, true, 0, 4.0, &page);
+    pumpLoop(frame, nullptr, true, 0, 4.0, &page, shouldCancel, cancellationContext);
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return;
     RefPtr<LocalFrame> lf = page.localMainFrame();
     if (lf)
         evalJS(*lf, "window.__spaProbe||'no-probe'", g_spaProbe, sizeof g_spaProbe);
@@ -3897,7 +3732,8 @@ static void wkPutPageInForeground(WebCore::Page* page)
 // 在已 emplace 的 g_session 上建立 Page、发起网络加载、settle、布局、提链接、绘制。
 // 约定:调用前 g_session 已 emplace 且 w/h 已设、load 已清零。成功返回 kOK 并把 page/mainFrame/client
 // 存入会话;失败返回负值(调用方 WebCoreSessionLoad 负责 teardown 不留半截会话)。
-static int buildSession(const char* url, int w, int h, uint8_t* outRGBA)
+static int buildSession(const char* url, int w, int h, uint8_t* outRGBA,
+                        WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
 {
     using namespace WebCore;
     URL parsedURL { String::fromUTF8(url) };
@@ -4086,9 +3922,13 @@ static int buildSession(const char* url, int w, int h, uint8_t* outRGBA)
     {
         PerfPhase perfSettle(&g_perfCur.settle);   // M4: network + settle wall time (tick count → `frames`)
         pumpLoop(*localMainFrame, &g_session->load.mainDone, /*allowEarlyStopWithoutNav*/ false,
-                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, /*pageForRendering*/ page.ptr());
+                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, page.ptr(), shouldCancel, cancellationContext, g_session->client);
     }
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
     perfMarkNavSettled();   // Apotheosis (M4 load timeline): t_settle
+    if (g_session->client && g_session->client->responseHandedOff())
+        return WEBCORE_LOAD_HANDLED;
 
     // Apotheosis (M3): "no load event" is not "nothing loaded". An ImageDocument (main
     // frame navigated to an image URL) and, occasionally, an HTML page hit by the
@@ -4124,7 +3964,11 @@ static int buildSession(const char* url, int w, int h, uint8_t* outRGBA)
 
     // SPA 模块求值探针:动态 import 入口模块,触发/复用其求值(可能挂载 React)。之后重取帧/view/document,
     // 因挂载可能改了 DOM/布局。非模块站点(probeSpaModule 内判 no-mod)不跑、零开销。
-    probeSpaModule(page.get(), *localMainFrame);
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
+    probeSpaModule(page.get(), *localMainFrame, shouldCancel, cancellationContext);
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
     localMainFrame = page->localMainFrame();
     if (!localMainFrame)
         return kErrFrameGone;
@@ -4202,38 +4046,11 @@ static int finishInteractionPaint(uint8_t* outRGBA)
 // at a specific WebCore-side redirect check instead.
 extern "C" void WebCorePortRecordNetError(int code, int type, const char* domain, const char* desc, const char* url)
 {
+    char host[256] = "";
+    copyUrlHost(host, sizeof host, url);
     std::snprintf(g_lastNetError, sizeof g_lastNetError,
-        "curlcode=%d type=%d domain=%s desc=%s url=%s",
-        code, type, domain ? domain : "", desc ? desc : "", url ? url : "");
-}
-
-// Apotheosis (2026-09-11): copy the host out of an absolute URL - "https://example.com/a?b" ->
-// "example.com". Deliberately string-level and not URL{}: this runs on a failure path where the
-// only thing wanted is a label for a log line, and the label must never be able to carry a query.
-static void copyUrlHost(char* out, size_t outLen, const char* url)
-{
-    if (!out || !outLen)
-        return;
-    out[0] = '\0';
-    if (!url || !*url)
-        return;
-    const char* p = std::strstr(url, "://");
-    p = p ? p + 3 : url;
-    const char* at = nullptr;
-    size_t n = 0;
-    for (const char* q = p; *q && *q != '/' && *q != '?' && *q != '#'; ++q) {
-        if (*q == '@')
-            at = q + 1;         // strip any userinfo
-        ++n;
-    }
-    if (at) {
-        n -= static_cast<size_t>(at - p);
-        p = at;
-    }
-    if (n > outLen - 1)
-        n = outLen - 1;
-    std::memcpy(out, p, n);
-    out[n] = '\0';
+        "curlcode=%d type=%d domain=%s desc=%s urlhost=%s",
+        code, type, domain ? domain : "", desc ? desc : "", host);
 }
 
 // Apotheosis (2026-09-11): the main frame's provisional load failed for good - no document byte
@@ -4581,54 +4398,17 @@ void WebCoreSetIPv4Only(int enable)
 // Engine-thread call; call it before the first navigation.
 void WebCoreSetPerfLogPath(const char* path)
 {
-    if (!path || !*path) {
-        g_perfOn = false;
-        g_apoNetTimingOn = false;
-        g_perfPath.clear();
-        return;
-    }
-    g_perfPath = path;
-    g_perfOn = true;
-    // Apotheosis (M4 load waterfall): WebKit's CurlRequest reads this flag on the curl worker
-    // thread to decide whether a response is worth a URL copy + a main-thread hop. It is a
-    // plain bool written once here, before any load; a torn read would only cost one missing
-    // or one extra waterfall entry, so no atomic.
-    g_apoNetTimingOn = true;
-    // Write the CSV header only into a fresh file (the log is appended across runs).
-    g_perfHeaderDone = false;
-    FILE* fp = nullptr;
-    if (fopen_s(&fp, g_perfPath.c_str(), "rb") == 0 && fp) {
-        std::fseek(fp, 0, SEEK_END);
-        if (std::ftell(fp) > 0)
-            g_perfHeaderDone = true;
-        std::fclose(fp);
-    }
+    // PerfLog flushes buffered rows before disabling or changing destinations.
+    g_perfLog.setPath(path);
+    g_apoNetTimingOn = path && *path;
 }
 
 // Apotheosis (0.2.6 诊断开关):最近一次导航的人读性能摘要,供 harness 追加进 browse-log.txt。
-//   引擎线程调。返回写入字节数;perf 关或无 nav 行时写 "n/a" 并返回 0。
+//   引擎线程调。返回写入字节数;无已完成 nav 时写诊断文案并返回 0。
+//   摘要独立于 CSV ring，flush 或关闭日志后仍保留最近一次已完成导航。
 int WebCorePerfLastNav(char* out, int len)
 {
-    if (!out || len <= 0)
-        return 0;
-    out[0] = 0;
-    const PerfRow* nav = nullptr;
-    for (int i = 0; i < g_perfRows; ++i)
-        if (g_perfRing[i].kind[0] == 'n')   // "nav"
-            nav = &g_perfRing[i];
-    if (!g_perfOn || !nav) {
-        std::snprintf(out, len, "perf off 或无导航记录");
-        return 0;
-    }
-    auto ms = [](double v, char* b, size_t n) { if (v >= 0) std::snprintf(b, n, "%.0fms", v); else std::snprintf(b, n, "-"); };
-    char bNet[24], bStyle[24], bRender[24], bPaint[24], bBack[24], bTotal[24];
-    ms(nav->netTtfb, bNet, sizeof bNet); ms(nav->styleLayout, bStyle, sizeof bStyle);
-    ms(nav->renderUpdate, bRender, sizeof bRender); ms(nav->paint, bPaint, sizeof bPaint);
-    ms(nav->backing, bBack, sizeof bBack); ms(nav->total, bTotal, sizeof bTotal);
-    int n = std::snprintf(out, len,
-        "total=%s ttfb=%s 样式布局=%s 渲染更新=%s 绘制=%s 后备=%s 帧=%d 子资源 ok=%d fail=%d gpu=%d",
-        bTotal, bNet, bStyle, bRender, bPaint, bBack, nav->frames, nav->subOk, nav->subFail, nav->gpu);
-    return n < 0 ? 0 : n;
+    return g_perfLog.lastNav(out, len);
 }
 
 // Apotheosis (M4 step 1): drain the in-memory perf ring to disk. Rows otherwise
@@ -4778,23 +4558,43 @@ int WebCoreGetLink(int i, int* x, int* y, int* w, int* h, char* url, int len)
 // curl is already globally initialized by CurlContext (touched in SetupRuntimeEnv).
 int WebCoreDownload(const char* url, const char* outPath)
 {
+    return WebCoreDownloadEx(url, outPath, 0);
+}
+
+int WebCoreDownloadEx(const char* url, const char* outPath, int preservePartial)
+{
     if (!url || !*url || !outPath || !*outPath)
         return -1;
-    // 先写到 .part 临时文件,成功才改名到目标;失败则删除 .part。避免:① 传输中途失败残留半截
-    // 文件;② "wb" 直接截断会在新下载失败时毁掉同名旧文件。
-    std::string partPath = std::string(outPath) + ".part";
+    // 先写到 .part 临时文件,成功才改名到目标。preservePartial 为真时失败保留
+    // .part 供诊断/后续 Range 重试;否则清理。任何情况下都不先截断最终文件。
+    const int width = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, outPath, -1, nullptr, 0);
+    if (width <= 1)
+        return -2;
+    std::wstring destination(static_cast<size_t>(width), L'\0');
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, outPath, -1, destination.data(), width))
+        return -2;
+    destination.pop_back();
+    const std::wstring partPath = destination + L".part";
+    const bool replaceExisting = GetFileAttributesW(destination.c_str()) != INVALID_FILE_ATTRIBUTES;
     FILE* fp = nullptr;
-    if (fopen_s(&fp, partPath.c_str(), "wb") != 0 || !fp)
+    if (_wfopen_s(&fp, partPath.c_str(), L"wbx") != 0 || !fp)
         return -2;
     CURL* h = curl_easy_init();
     if (!h) {
         std::fclose(fp);
-        std::remove(partPath.c_str());
+        _wremove(partPath.c_str());
         return -3;
     }
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(h, CURLOPT_MAXREDIRS, 10L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(h, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+    curl_easy_setopt(h, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+#endif
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, webcoreDownloadWrite);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, fp);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 120L);
@@ -4837,7 +4637,7 @@ int WebCoreDownload(const char* url, const char* outPath)
     long code = 0;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
     curl_easy_cleanup(h);
-    std::fclose(fp);
+    const bool closed = std::fclose(fp) == 0;
 
     // Set-Cookie 写回共享 jar。CookieJarDB::canAcceptCookie 仍会做域校验(现在有真 PSL 了),
     // 所以某一跳的 URL 记岔了最多是这条 cookie 被拒,不会写进错误的域。
@@ -4851,17 +4651,20 @@ int WebCoreDownload(const char* url, const char* outPath)
         }
     }
     if (rc != CURLE_OK) {
-        std::remove(partPath.c_str());
+        if (!preservePartial) _wremove(partPath.c_str());
         return -100 - static_cast<int>(rc);
     }
-    if (code < 200 || code >= 400) {   // HTTP 错误:不留文件
-        std::remove(partPath.c_str());
+    if (!closed) {
+        if (!preservePartial) _wremove(partPath.c_str());
+        return -4;
+    }
+    if (code < 200 || code >= 300) {   // HTTP 错误:默认不留文件
+        if (!preservePartial) _wremove(partPath.c_str());
         return static_cast<int>(code);
     }
-    // 成功:.part → 目标(覆盖旧的)。rename 在目标已存在时可能失败,先删目标。
-    std::remove(outPath);
-    if (std::rename(partPath.c_str(), outPath) != 0) {
-        std::remove(partPath.c_str());
+    // Publish the completed file without deleting any previous destination on failure.
+    if (!MoveFileExW(partPath.c_str(), destination.c_str(), replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0)) {
+        if (!preservePartial) _wremove(partPath.c_str());
         return -4;
     }
     return static_cast<int>(code);
@@ -5227,6 +5030,12 @@ int WebCoreLoadUrl(const char* url, int w, int h, uint8_t* outRGBA)
 // 在同一活文档上交互。返回 0 成功(语义同 WebCoreLoadUrl),失败已自动清理会话。
 int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA)
 {
+    return WebCoreSessionLoadInterruptible(url, w, h, outRGBA, nullptr, nullptr);
+}
+
+int WebCoreSessionLoadInterruptible(const char* url, int w, int h, uint8_t* outRGBA,
+                                    WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
+{
     if (!url || !outRGBA || !isValidSurfaceSize(w, h))
         return kErrBadArgs;
     ensureWebCoreInitialized();
@@ -5238,6 +5047,8 @@ int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA)
     // One attempt at the navigation, from a clean slate. Everything a previous attempt could have
     // left behind is reset here rather than above, so a retry starts exactly where the first one did.
     auto attemptLoad = [&]() -> int {
+        if (shouldCancel && shouldCancel(cancellationContext))
+            return kErrLoadCancelled;
         g_lastNetError[0] = '\0';
         g_spaProbe[0] = '\0';
         g_pageProbe[0] = '\0';
@@ -5250,9 +5061,11 @@ int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA)
         g_session.emplace();
         g_session->w = w;
         g_session->h = h;
-        int r = buildSession(url, w, h, outRGBA);
-        if (r != kOK)
-            teardownSession();   // 失败不留半截会话
+        int r = buildSession(url, w, h, outRGBA, shouldCancel, cancellationContext);
+        if (shouldCancel && shouldCancel(cancellationContext))
+            r = kErrLoadCancelled;
+        if (r != kOK && r != WEBCORE_LOAD_HANDLED)
+            teardownSession();   // Keep a transfer request queued until the shell drains it.
         return r;
     };
 
@@ -5269,7 +5082,7 @@ int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA)
     // watchdog) is a link that is answering too slowly for a second helping to help.
     const MonotonicTime attemptStart = MonotonicTime::now();
     int rc = attemptLoad();
-    if (rc != kOK && g_mainFailCode && isRetriableTransportError(g_mainFailCode)
+    if (rc < 0 && rc != kErrLoadCancelled && g_mainFailCode && isRetriableTransportError(g_mainFailCode)
         && (MonotonicTime::now() - attemptStart).seconds() < kNetRetryMaxFirstAttemptSeconds) {
         writeNetRetryStage(g_mainFailHost, g_mainFailCode, 1);
         rc = attemptLoad();
@@ -5448,7 +5261,8 @@ static void holdPump(WebCore::LocalFrame& frame, WebCore::Page* pageForRendering
 // EventHandler dispatches 'dblclick' off exactly this number, see PlatformMouseEvent::clickCount())
 // can share every line of this with the ordinary single click. WebCoreClickAt below is unchanged
 // (clickCount=1); no existing caller's signature moves.
-static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA)
+static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA,
+                       WebCoreLoadCancellationCheck shouldCancel = nullptr, void* cancellationContext = nullptr)
 {
     using namespace WebCore;
     if (!outRGBA)
@@ -5460,6 +5274,8 @@ static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA)
     g_inPump = true;
     PumpGuard guard;   // 任何返回路径复位 g_inPump
     PerfOpGuard perfOp("click", nullptr, 0, 0);   // M4
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
 
     RefPtr<LocalFrame> lf = g_session->mainFrame;
     RefPtr<LocalFrameView> view = lf->view();
@@ -5563,8 +5379,15 @@ static int clickAtImpl(int x, int y, int clickCount, uint8_t* outRGBA)
     {
         PerfPhase perfSettle(&g_perfCur.settle);   // M4
         pumpLoop(*lf, &g_session->load.mainDone, /*allowEarlyStopWithoutNav*/ true,
-                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, /*pageForRendering*/ g_session->page.get());
+                 /*settleCapTicks*/ 160, /*watchdog*/ 30.0, g_session->page.get(),
+                 shouldCancel, cancellationContext, g_session->client);
     }
+    if (shouldCancel && shouldCancel(cancellationContext)) {
+        teardownSession();
+        return kErrLoadCancelled;
+    }
+    if (g_session->client && g_session->client->responseHandedOff())
+        return WEBCORE_LOAD_HANDLED;
 
     // 导航会重建 view/frame,重新校验 + 重取。
     lf = g_session->page->localMainFrame();
@@ -5608,6 +5431,12 @@ int WebCoreClickAt(int x, int y, uint8_t* outRGBA)
 int WebCoreClickAtCount(int x, int y, int clickCount, uint8_t* outRGBA)
 {
     return clickAtImpl(x, y, clickCount, outRGBA);
+}
+
+int WebCoreClickAtCountInterruptible(int x, int y, int clickCount, uint8_t* outRGBA,
+                                     WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
+{
+    return clickAtImpl(x, y, clickCount, outRGBA, shouldCancel, cancellationContext);
 }
 
 // 垂直滚动 dy 像素(正=向下)并重绘。每 tick isolatedUpdateRendering 驱动 IntersectionObserver,
@@ -6597,24 +6426,80 @@ extern "C" void apoClipboardWrite(const char* utf8, int len); // len<0 = NUL 结
 // 与其它 C ABI 一样只在引擎线程串行调用(harness 的 WebEngine::post),所以可以直接
 // 判 g_session / g_inPump,和 WebCoreClickAt 同一套约定。
 //
-// 走 Document::execCommand() 而不是直接调 Editor: Editor::performCutOrCopy 是 private,
-// 而 execCommand 是公开入口,页面自己的 document.execCommand('copy') 也走它 —— 同一
-// 条路,同一套 enable/权限/Selection 检查,壳和页面行为完全一致。execCommand 内部
-// Editor::command("copy") -> performCutOrCopy(CopyAction) -> Pasteboard::writePlainText /
-// writeSelection -> stubs-pasteboard.cpp 的引擎侧缓冲。
+// Shell menu commands use the editor's menu/key-binding source. Page JavaScript
+// continues to go through WebCore's DOM permission and user-activation checks.
 static int apoExecEditingCommand(const char* command)
 {
     if (!g_session || !g_session->mainFrame)
         return kErrNoSession;
     if (g_inPump)
         return kErrBusy;
-    RefPtr<Document> doc = g_session->mainFrame->document();
-    if (!doc)
+    RefPtr<LocalFrame> frame = g_session->page->focusController().focusedOrMainFrame();
+    if (!frame || !frame->document())
         return kErrNoDocument;
-    auto result = doc->execCommand(String::fromUTF8(command), true);
-    if (result.hasException())
+    return frame->editor().command(String::fromUTF8(command)).execute() ? kOK : kErrEditingRefused;
+}
+
+int WebCoreSelectWordAt(int x, int y, uint8_t* outRGBA)
+{
+    if (!outRGBA)
         return kErrBadArgs;
-    return result.releaseReturnValue() ? kOK : kErrEditingRefused;
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    RefPtr<LocalFrame> frame = g_session->mainFrame;
+    RefPtr<LocalFrameView> view = frame->view();
+    if (!view)
+        return kErrNoView;
+
+    g_inPump = true;
+    PumpGuard guard;
+    const auto point = view->windowToContents(IntPoint(x, y));
+    const auto hit = frame->eventHandler().hitTestResultAtPoint(LayoutPoint(point),
+        { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active });
+    frame->eventHandler().selectClosestContextualWordOrLinkFromHitTestResult(hit, DontAppendTrailingWhitespace);
+    return finishInteractionPaint(outRGBA);
+}
+
+int WebCoreExtendSelectionAt(int x, int y, uint8_t* outRGBA)
+{
+    using namespace WebCore;
+    if (!outRGBA)
+        return kErrBadArgs;
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    RefPtr<LocalFrame> frame = g_session->mainFrame;
+    RefPtr<LocalFrameView> view = frame->view();
+    if (!view)
+        return kErrNoView;
+
+    g_inPump = true;
+    PumpGuard guard;
+    const VisibleSelection previous = frame->selection().selection();
+    if (!previous.isRange())
+        return kErrEditingRefused;
+    const auto point = view->windowToContents(IntPoint(x, y));
+    const auto hit = frame->eventHandler().hitTestResultAtPoint(LayoutPoint(point),
+        { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active });
+    RefPtr<Node> node = hit.targetNode();
+    auto* renderer = node ? node->renderer() : nullptr;
+    if (!renderer || !node->canStartSelection() || renderer->style().usedUserSelect() == UserSelect::None)
+        return kErrEditingRefused;
+    const auto end = renderer->visiblePositionForPoint(hit.localPoint(), HitTestSource::User);
+    if (end.isNull())
+        return kErrEditingRefused;
+    const auto order = treeOrder<ComposedTree>(end.deepEquivalent(), previous.visibleStart().deepEquivalent());
+    if (order == std::partial_ordering::unordered)
+        return kErrEditingRefused;
+    VisibleSelection next(order < 0 ? previous.visibleEnd() : previous.visibleStart(), end);
+    if (!next.isRange())
+        return kErrEditingRefused;
+    frame->selection().setSelection(next, { FrameSelection::SetSelectionOption::CloseTyping,
+        FrameSelection::SetSelectionOption::IsUserTriggered });
+    return finishInteractionPaint(outRGBA);
 }
 
 int WebCoreCopySelection(void)
@@ -6629,36 +6514,15 @@ int WebCoreCutSelection(void)
 
 int WebCorePaste(void)
 {
-    if (!g_session || !g_session->mainFrame)
-        return kErrNoSession;
-    if (g_inPump)
-        return kErrBusy;
-    RefPtr<Document> doc = g_session->mainFrame->document();
-    if (!doc)
-        return kErrNoDocument;
-    // buffer 空(壳还没从系统剪贴板回填)时 paste 会插入空串,先挡掉。
     char probe[4];
     if (apoClipboardRead(probe, sizeof(probe)) == -1)
         return kErrEditingRefused;
-    auto result = doc->execCommand("paste"_s, true);
-    if (result.hasException())
-        return kErrBadArgs;
-    return result.releaseReturnValue() ? kOK : kErrEditingRefused;
+    return apoExecEditingCommand("paste");
 }
 
 int WebCoreSelectAll(void)
 {
-    if (!g_session || !g_session->mainFrame)
-        return kErrNoSession;
-    if (g_inPump)
-        return kErrBusy;
-    RefPtr<Document> doc = g_session->mainFrame->document();
-    if (!doc)
-        return kErrNoDocument;
-    auto result = doc->execCommand("selectAll"_s, true);
-    if (result.hasException())
-        return kErrBadArgs;
-    return result.releaseReturnValue() ? kOK : kErrEditingRefused;
+    return apoExecEditingCommand("selectAll");
 }
 
 int WebCoreClipboardGetText(char* outUtf8, int cap)
@@ -7378,9 +7242,14 @@ void WebCorePreconnect(const char* url)
 
 int WebCoreEnableCompositing()
 {
-    if (!g_session || !g_session->chrome)
+    if (!g_gpuActive || !g_session || !g_session->chrome)
         return 0;
     return g_session->chrome->rootLayer() != nullptr ? 1 : 0;
+}
+
+int WebCoreGetLastPaintPath()
+{
+    return static_cast<int>(g_lastPaintPath);
 }
 
 // M2:初始化 GPU 合成呈现。引擎线程调一次。
@@ -7419,6 +7288,8 @@ int WebCoreGpuInit(void* nativeWindow, int w, int h)
     g_gpuH = h;
     g_gpuPresentMode = (nativeWindow != nullptr);   // 有窗口表面 → 直呈现;否则离屏 readback
     g_gpuActive = true;
+    g_gpuPresentFallback.reset();                    // explicit context recovery clears a prior present latch
+    g_lastPaintPath = WEBCORE_PAINT_PATH_NONE;
     // Apotheosis (0.2.5.17): a session that was built on the software fallback already has a
     // PortChromeClient (it is installed unconditionally now, for its pickers and dialogs), but
     // that client's compositing hooks were inert. Arm them here so a GPU init that lands on a
@@ -7433,14 +7304,18 @@ int WebCoreGpuInit(void* nativeWindow, int w, int h)
 int WebCoreComposite()
 {
     using namespace WebCore;
-    if (!g_gpuActive || !g_session || !g_session->page || !g_session->chrome)
+    if (!g_gpuActive)
+        return g_gpuPresentFallback.canAttempt() ? kErrNoSession : kGpuErrUnavailable;
+    if (!g_session || !g_session->page || !g_session->chrome)
         return kErrNoSession;
     RefPtr<LocalFrame> lf = g_session->page->localMainFrame();
     RefPtr<LocalFrameView> view = lf ? lf->view() : nullptr;
     GraphicsLayer* root = g_session->chrome->rootLayer();
     if (!view || !root)
         return kErrNoView;
-    return gpuPresent(*view, g_gpuW, g_gpuH, *root);
+    const int status = gpuPresent(*view, g_gpuW, g_gpuH, *root);
+    g_lastPaintPath = status == kOK ? WEBCORE_PAINT_PATH_GPU_PRESENT : WEBCORE_PAINT_PATH_SOFTWARE;
+    return status;
 }
 
 // M2(离屏验证):把当前会话图层树经 TextureMapper 合成到离屏纹理,readback 出 RGBA 到 outRGBA(>= w*h*4)。
@@ -7449,7 +7324,9 @@ int WebCoreComposite()
 int WebCoreCompositeReadback(uint8_t* outRGBA)
 {
     using namespace WebCore;
-    if (!g_gpuActive || !g_session || !g_session->page || !g_session->chrome)
+    if (!g_gpuActive)
+        return g_gpuPresentFallback.canAttempt() ? kErrNoSession : kGpuErrUnavailable;
+    if (!g_session || !g_session->page || !g_session->chrome)
         return kErrNoSession;
     if (!outRGBA)
         return kErrBadArgs;
@@ -7459,7 +7336,9 @@ int WebCoreCompositeReadback(uint8_t* outRGBA)
     if (!view || !root)
         return kErrNoView;
     int nonWhite = 0;
-    return gpuCompositeReadback(*view, g_gpuW, g_gpuH, *root, outRGBA, nonWhite);
+    const int status = gpuCompositeReadback(*view, g_gpuW, g_gpuH, *root, outRGBA, nonWhite);
+    g_lastPaintPath = status == kOK ? WEBCORE_PAINT_PATH_GPU_READBACK : WEBCORE_PAINT_PATH_SOFTWARE;
+    return status;
 }
 
 // M2 调试:运行时设离屏 readback 的翻转(找正确朝向用)。flipH/flipV 非0=反转列/行。
@@ -7541,30 +7420,52 @@ int WebCoreGpuLayerInfo(char* out, int len)
 
 int WebCoreFocusedEditable()
 {
+    return WebCoreFocusedInputKind() != WebCoreInputNone;
+}
+
+int WebCoreFocusedInputKind(void)
+{
     using namespace WebCore;
     if (!g_session || !g_session->mainFrame || g_inPump)
-        return 0;
+        return WebCoreInputNone;
     RefPtr<LocalFrame> lf = g_session->mainFrame;
-    // 优先按聚焦元素类型判定(确定性):text input / textarea / contenteditable → 可编辑(弹键盘)。
-    //   canEdit() 在 headless 下时有假阴,故只作兜底。
     if (RefPtr<Document> doc = lf->document()) {
-        if (RefPtr<Element> fe = doc->focusedElement()) {
-            if (is<HTMLInputElement>(*fe))
-                return downcast<HTMLInputElement>(*fe).isTextField() ? 1 : 0;
-            if (is<HTMLTextAreaElement>(*fe))
-                return 1;
-            if (is<HTMLElement>(*fe) && downcast<HTMLElement>(*fe).isContentEditable())
-                return 1;
+        if (RefPtr<Element> focused = doc->focusedElement()) {
+            if (auto* input = dynamicDowncast<HTMLInputElement>(*focused)) {
+                if (!input->isTextField())
+                    return WebCoreInputNone;
+                if (input->isPasswordField())
+                    return WebCoreInputPassword;
+                if (input->isSearchField())
+                    return WebCoreInputSearch;
+                if (input->isEmailField())
+                    return WebCoreInputEmail;
+                if (input->isNumberField())
+                    return WebCoreInputNumber;
+                if (input->isTelephoneField())
+                    return WebCoreInputTelephone;
+                if (input->isURLField())
+                    return WebCoreInputUrl;
+                return WebCoreInputText;
+            }
+            if (is<HTMLTextAreaElement>(*focused)
+                || (is<HTMLElement>(*focused) && downcast<HTMLElement>(*focused).isContentEditable()))
+                return WebCoreInputText;
         }
     }
-    return lf->editor().canEdit() ? 1 : 0;
+    return lf->editor().canEdit() ? WebCoreInputText : WebCoreInputNone;
 }
 
 // 向聚焦的可编辑元素插入文本,pump 让 JS 反应,重绘。返回 0 成功。
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
 {
+    return WebCoreReplaceImeSuffix("", utf8, outRGBA);
+}
+
+int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA)
+{
     using namespace WebCore;
-    if (!utf8 || !outRGBA)
+    if (!oldUtf8 || !newUtf8 || !outRGBA)
         return kErrBadArgs;
     if (!g_session || !g_session->mainFrame)
         return kErrNoSession;
@@ -7574,7 +7475,10 @@ int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
     PumpGuard guard;
     RefPtr<LocalFrame> lf = g_session->mainFrame;
     RefPtr<Document> doc = lf->document();
-    String text = String::fromUTF8(utf8);
+    String oldSuffix = String::fromUTF8(oldUtf8);
+    String text = String::fromUTF8(newUtf8);
+    if (oldSuffix.isNull() || text.isNull())
+        return kErrBadArgs;
 
     // ★ "字进了 DOM 却 value 恒空"根因(真机 imedebug 实证:fe=input canEditAfter=1 inserted=1 但 valueLen 恒=0):
     //   App Container/headless 下 editor().canEdit() 虽真,FrameSelection 却不在该 input 的内嵌编辑器里 →
@@ -7590,23 +7494,36 @@ int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
     if (fe && is<HTMLInputElement>(*fe) && downcast<HTMLInputElement>(*fe).isTextField()) {
         feTag = "input"; pathTag = "direct";
         auto& input = downcast<HTMLInputElement>(*fe);
-        String cur = input.value();                                   // ValueOrReference<String> → const String&
-        (void)input.setValue(makeString(cur, text), DispatchNoEvent); // 末尾追加(默认 SetSelectionToEnd 置光标)
+        String cur = input.value();
+        if (!oldSuffix.isEmpty() && !cur.endsWith(oldSuffix))
+            return kErrEditingRefused;
+        (void)input.setValue(makeString(cur.left(cur.length() - oldSuffix.length()), text), DispatchNoEvent);
         input.dispatchInputEvent();
         inserted = 1;
     } else if (fe && is<HTMLTextAreaElement>(*fe)) {
         feTag = "textarea"; pathTag = "direct";
         auto& ta = downcast<HTMLTextAreaElement>(*fe);
         String cur = ta.value();
-        (void)ta.setValue(makeString(cur, text), DispatchNoEvent);
+        if (!oldSuffix.isEmpty() && !cur.endsWith(oldSuffix))
+            return kErrEditingRefused;
+        (void)ta.setValue(makeString(cur.left(cur.length() - oldSuffix.length()), text), DispatchNoEvent);
         ta.dispatchInputEvent();
         inserted = 1;
     } else {
         feTag = fe ? "other" : "none"; pathTag = "editor";   // contenteditable / 自定义编辑器
         if (lf->editor().canEdit()) {
-            lf->editor().insertTextWithoutSendingTextEvent(text, false, nullptr);
+            const unsigned deletions = WTF::numGraphemeClusters(oldSuffix);
+            for (unsigned i = 0; i < deletions; ++i) {
+                if (!lf->editor().command("DeleteBackward"_s).execute())
+                    break;
+            }
+            if (!text.isEmpty())
+                lf->editor().insertTextWithoutSendingTextEvent(text, false, nullptr);
             inserted = 1;
         } else {
+            // No editable target remains for a composition replacement.
+            if (!oldSuffix.isEmpty())
+                return kErrEditingRefused;
             // 兜底:合成键事件(Char 默认动作)。
             OptionSet<PlatformEvent::Modifier> mods;
             MonotonicTime t = MonotonicTime::now();
@@ -7636,6 +7553,83 @@ int WebCoreTypeText(const char* utf8, uint8_t* outRGBA)
     return finishInteractionPaint(outRGBA);
 }
 
+int WebCoreGetImeEditingState(WebCoreImeEditingState* out)
+{
+    using namespace WebCore;
+    if (!out)
+        return kErrBadArgs;
+    *out = {};
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    RefPtr<Document> doc = g_session->mainFrame->document();
+    RefPtr<Element> fe = doc ? doc->focusedElement() : nullptr;
+    if (fe && is<HTMLInputElement>(*fe) && downcast<HTMLInputElement>(*fe).isTextField()) {
+        auto& input = downcast<HTMLInputElement>(*fe);
+        out->inputKind = WebCoreFocusedInputKind();
+        out->valueLength = input.value()->length();
+        out->selectionStart = input.selectionStart();
+        out->selectionEnd = input.selectionEnd();
+        return kOK;
+    }
+    if (fe && is<HTMLTextAreaElement>(*fe)) {
+        auto& textarea = downcast<HTMLTextAreaElement>(*fe);
+        out->inputKind = WebCoreFocusedInputKind();
+        out->valueLength = textarea.value()->length();
+        out->selectionStart = textarea.selectionStart();
+        out->selectionEnd = textarea.selectionEnd();
+        return kOK;
+    }
+    return kErrEditingRefused;
+}
+
+int WebCoreReplaceImeRange(unsigned start, unsigned deleteLength, const char* utf8, uint8_t* outRGBA)
+{
+    using namespace WebCore;
+    if (!utf8 || !outRGBA)
+        return kErrBadArgs;
+    if (!g_session || !g_session->mainFrame)
+        return kErrNoSession;
+    if (g_inPump)
+        return kErrBusy;
+    String text = String::fromUTF8(utf8);
+    if (text.isNull())
+        return kErrBadArgs;
+
+    g_inPump = true;
+    PumpGuard guard;
+    RefPtr<LocalFrame> lf = g_session->mainFrame;
+    RefPtr<Document> doc = lf->document();
+    RefPtr<Element> fe = doc ? doc->focusedElement() : nullptr;
+    bool applied = false;
+    if (fe && is<HTMLInputElement>(*fe) && downcast<HTMLInputElement>(*fe).isTextField()) {
+        auto& input = downcast<HTMLInputElement>(*fe);
+        unsigned length = input.value()->length();
+        if (start > length || deleteLength > length - start)
+            return kErrEditingRefused;
+        input.setSelectionRange(start, start + deleteLength);
+        applied = lf->editor().command("insertText"_s).execute(text);
+    } else if (fe && is<HTMLTextAreaElement>(*fe)) {
+        auto& textarea = downcast<HTMLTextAreaElement>(*fe);
+        unsigned length = textarea.value()->length();
+        if (start > length || deleteLength > length - start)
+            return kErrEditingRefused;
+        textarea.setSelectionRange(start, start + deleteLength);
+        applied = lf->editor().command("insertText"_s).execute(text);
+    } else {
+        return kErrEditingRefused;
+    }
+    if (!applied)
+        return kErrEditingRefused;
+
+    g_imeDiag = "path=range start=" + std::to_string(start)
+              + " deleteLength=" + std::to_string(deleteLength)
+              + " insertLength=" + std::to_string(text.length());
+    pumpQuick(*lf, g_session->page.get());
+    return finishInteractionPaint(outRGBA);
+}
+
 // 诊断:最近一次 WebCoreTypeText 的可编辑/聚焦/插入状态(排查"打字不进框")。
 int WebCoreEditDebug(char* out, int cap)
 {
@@ -7648,7 +7642,15 @@ int WebCoreEditDebug(char* out, int cap)
 // 特殊键:0=退格(DeleteBackward),1=回车(派发真键盘事件:单行 input 触发表单提交、textarea 换行,可能导航)。
 int WebCoreKeyAction(int action, uint8_t* outRGBA)
 {
+    return WebCoreKeyActionInterruptible(action, outRGBA, nullptr, nullptr);
+}
+
+int WebCoreKeyActionInterruptible(int action, uint8_t* outRGBA,
+                                  WebCoreLoadCancellationCheck shouldCancel, void* cancellationContext)
+{
     using namespace WebCore;
+    if (shouldCancel && shouldCancel(cancellationContext))
+        return kErrLoadCancelled;
     if (!outRGBA)
         return kErrBadArgs;
     if (!g_session || !g_session->mainFrame)
@@ -7709,7 +7711,14 @@ int WebCoreKeyAction(int action, uint8_t* outRGBA)
     } else {
         return kErrBadArgs;
     }
-    pumpLoop(*lf, &g_session->load.mainDone, true, 160, 30.0, g_session->page.get());
+    pumpLoop(*lf, &g_session->load.mainDone, true, 160, 30.0, g_session->page.get(),
+        shouldCancel, cancellationContext, g_session->client);
+    if (shouldCancel && shouldCancel(cancellationContext)) {
+        teardownSession();
+        return kErrLoadCancelled;
+    }
+    if (g_session->client && g_session->client->responseHandedOff())
+        return WEBCORE_LOAD_HANDLED;
     return finishInteractionPaint(outRGBA);
 }
 
@@ -8010,8 +8019,27 @@ int WebCoreLiveTick(uint8_t* outRGBA)
         return kErrBadArgs;
     if (!g_session || !g_session->page)
         return kErrNoSession;
-    if (g_inPump)
+    if (g_inPump) {
+        if (g_perfLog.enabled()) {
+            WebCorePort::FrameRenderer renderer = WebCorePort::FrameRenderer::Software;
+            if (perfRendererForPath(g_lastPaintPath, renderer))
+                g_perfLog.recordFrameDrop(renderer);
+        }
         return kErrBusy;
+    }
+
+    const bool framePerf = g_perfLog.enabled();
+    PerfCpuSample frameCpuStart {}, frameCpuEnd {};
+    if (framePerf)
+        perfReadCpuSample(frameCpuStart);
+    WebCorePort::FrameRenderer previousRenderer = WebCorePort::FrameRenderer::Software;
+    bool hasPreviousRenderer = false;
+    if (framePerf)
+        hasPreviousRenderer = perfRendererForPath(g_lastPaintPath, previousRenderer);
+    auto recordDroppedFrame = [&] {
+        if (framePerf && hasPreviousRenderer)
+            g_perfLog.recordFrameDrop(previousRenderer);
+    };
 
     // Apotheosis (event-driven present): the composite the last wake-up asked for starts here, so
     // re-arm the wake path. Anything invalidated from now on - including from inside this very
@@ -8024,7 +8052,7 @@ int WebCoreLiveTick(uint8_t* outRGBA)
     // 所以空白占位图会一直等到下一次点击/滚动的 pumpLoop 才刷新。实时 tick 先轻量转几轮队列。
     PerfOpGuard perfOp("tick", nullptr, 0, 0);   // M4
     // After perfBegin() (it resets the row): wake-ups fired since the previous tick -> wake_count.
-    if (g_perfOn)
+    if (g_perfLog.enabled())
         g_perfCur.wakes = static_cast<int>(g_presentWakes.exchange(0, std::memory_order_relaxed));
     for (int i = 0; i < 3; ++i)
         RunLoop::cycle();
@@ -8033,15 +8061,21 @@ int WebCoreLiveTick(uint8_t* outRGBA)
         g_session->page->isolatedUpdateRendering();   // 推进一帧动画/rAF/IO(可能跑 JS,甚至导航/换帧)
     }
     RefPtr<LocalFrame> lf = g_session->page->localMainFrame();
-    if (!lf)
+    if (!lf) {
+        recordDroppedFrame();
         return kErrFrameGone;
+    }
     g_session->mainFrame = lf;
     RefPtr<LocalFrameView> view = lf->view();
-    if (!view)
+    if (!view) {
+        recordDroppedFrame();
         return kErrNoView;
+    }
     RefPtr<Document> doc = lf->document();
-    if (!doc)
+    if (!doc) {
+        recordDroppedFrame();
         return kErrNoDocument;
+    }
     doc->eventLoop().performMicrotaskCheckpoint(doc->vm());
     {
         PerfPhase perfLayout(&g_perfCur.styleLayout);   // M4
@@ -8060,6 +8094,7 @@ int WebCoreLiveTick(uint8_t* outRGBA)
         const double nowSec = monotonicSeconds();
         if (nowSec - g_navTickCompositeSec < kNavWakeIntervalSec) {
             WebCorePort::presentRequested();   // throttled: comes back as the next allowed wake
+            recordDroppedFrame();
             return kOK;
         }
         g_navTickCompositeSec = nowSec;
@@ -8107,6 +8142,19 @@ int WebCoreLiveTick(uint8_t* outRGBA)
     if (g_gpuActive)
         g_gpuScrollFast = true;
     const int prc = paintToRGBA(*view, g_session->w, g_session->h, outRGBA, nonWhite);
+    if (framePerf) {
+        WebCorePort::FrameRenderer renderedPath = WebCorePort::FrameRenderer::Software;
+        const bool hasRenderedPath = perfRendererForPath(g_lastPaintPath, renderedPath);
+        if (prc == kOK && hasRenderedPath) {
+            double cpuMs = -1;
+            const double frameTimestampMs = monotonicSeconds() * 1000.0;
+            if (perfReadCpuSample(frameCpuEnd))
+                cpuMs = perfCpuMilliseconds(frameCpuStart, frameCpuEnd);
+            g_perfLog.recordFrame(renderedPath, frameTimestampMs, cpuMs);
+        } else {
+            recordDroppedFrame();
+        }
+    }
     // Apotheosis (event-driven present): belt and braces for the "still dirty when the tick ended"
     // case - a repaint request that landed after gpuPresent() consumed takeNeedsPresent(), or one
     // notePendingRasterTiles() re-armed. presentRequested() is a no-op when a wake is already armed

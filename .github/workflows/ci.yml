@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [media-mf]
+    branches: [media-mf, dev/apotheosis-mobilecore-preview]
   pull_request:
     branches: [media-mf]
   workflow_dispatch:
@@ -10,8 +10,8 @@ on:
 permissions:
   contents: read
 
-# 本仓库的引擎构建需要 GB 级 WebKit 源码树 + ARM32 UWP 工具链 + 真机，CI 跑不了构建
-# （见 AGENTS.md）。CI 守的是那些"踩过才知道"的纪律——每一项都对应一次真实的事故：
+# 轻量 CI 守工程纪律；完整 ARM32 构建由 arm32-uwp-full.yml 承担。
+# 每一项都对应一次真实的事故：
 #   · ABI 两份头不同步      → 链接/运行时 ABI 不一致（2026-10 实测曾漂移 649 行）
 #   · 非 ASCII 路径         → Ruby 代码生成器 / meson 直接炸
 #   · .ps1 语法错误         → 部署链路在设备在线的那几分钟里才暴露
@@ -113,8 +113,12 @@ jobs:
           $oldVer = Get-Ver "${{ steps.base.outputs.base }}"
           $newVer = Get-Ver 'HEAD'
           Write-Host "harness/port changed -> manifest version must move: '$oldVer' -> '$newVer'"
-          if ((-not $oldVer) -or (-not $newVer) -or ($oldVer -eq $newVer)) {
-            Write-Host "::error file=$manifest::改了 harness/ 或 port/ 但版本号没升——同版重装是静默 no-op，设备会继续跑旧二进制"
+          if ($oldVer -notmatch '^\d+\.\d+\.\d+\.\d+$' -or $newVer -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            Write-Host "::error file=$manifest::AppX 版本必须是四段数字"
+            exit 1
+          }
+          if ([version]$newVer -le [version]$oldVer) {
+            Write-Host "::error file=$manifest::改了 harness/ 或 port/ 但版本号没有严格递增——同版重装是静默 no-op，设备会继续跑旧二进制"
             exit 1
           }
           Write-Host "version bump OK"
@@ -150,6 +154,262 @@ jobs:
           }
           if ($fail) { exit 1 }
           Write-Host "all $($files.Count) tracked .ps1 parse OK"
+
+  address-bar:
+    name: 地址栏规范化 / Address normalization
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run address normalization tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_address_normalize.cpp -o /tmp/test-address-normalize
+          /tmp/test-address-normalize
+
+  navigation-security:
+    name: 导航安全状态 / Navigation security state
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run navigation security tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_navigation_security.cpp -o /tmp/test-navigation-security
+          /tmp/test-navigation-security
+
+  address-context-actions:
+    name: 地址栏上下文动作 / Address context actions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run clipboard address tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/shell/test_address_context_actions.cpp -o /tmp/test-address-context-actions
+          /tmp/test-address-context-actions
+      - name: Check URL context menu wiring and commands
+        run: python3 tests/ui/check_url_context_actions.py
+
+  media-audio-startup:
+    name: 媒体音频启动 / Media audio startup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run AudioGraph startup state tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/media/test_audio_startup_state.cpp -o /tmp/test-audio-startup-state
+          /tmp/test-audio-startup-state
+      - name: Compile and run AudioGraph generation cancellation tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/media/test_audio_generation.cpp -o /tmp/test-audio-generation
+          /tmp/test-audio-generation
+
+  uibridge-callback-lock:
+    name: UIBridge 回调重入 / UIBridge callback re-entry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run UIBridge callback re-entry tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -pthread -I tests/uibridge/fakes -I port tests/uibridge/test_callback_reentry.cpp port/PortUIBridge.cpp -o /tmp/test-uibridge-callback-reentry
+          timeout 15s /tmp/test-uibridge-callback-reentry
+
+  gpu-present-fallback:
+    name: GPU 呈现回退 / GPU present fallback
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run fake-GL present fallback tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I port tests/gpu/test_present_fallback.cpp -o /tmp/test-gpu-present-fallback
+          /tmp/test-gpu-present-fallback
+      - name: Check synchronized ABI and driver/host wiring
+        run: python3 tests/gpu/check_present_wiring.py
+
+  perf-log-lifecycle:
+    name: Perf 日志生命周期 / Perf log lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run perf log lifecycle tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I port tests/perf/test_perf_log.cpp port/PortPerfLog.cpp port/PortFrameBudget.cpp -o /tmp/test-perf-log
+          /tmp/test-perf-log
+
+  frame-budget:
+    name: 帧预算指标 / Frame budget metrics
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run frame budget tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I port tests/perf/test_frame_budget.cpp port/PortPerfLog.cpp port/PortFrameBudget.cpp -o /tmp/test-frame-budget
+          /tmp/test-frame-budget
+      - name: Check driver and build wiring
+        run: python3 tests/perf/check_frame_budget_wiring.py
+
+  ime-range:
+    name: IME range ABI / IME range editing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synchronized range-editing ABI
+        run: python3 tests/ime/check_range_editing.py
+
+  tab-ids:
+    name: 标签稳定标识 / Stable tab identities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check stable tab identity coverage
+        run: python3 tests/ui/check_tab_ids.py
+
+  tab-transition:
+    name: 标签切换清理 / Tab transition cleanup
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check centralized tab transition cleanup
+        run: python3 tests/ui/check_tab_transition.py
+
+  tab-persistence:
+    name: 标签持久化 / Tab persistence
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check bounded atomic tab persistence
+        run: python3 tests/ui/check_tab_persistence.py
+
+  bookmark-store:
+    name: 本地书签存储 / Local bookmark store
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run WinRT-free bookmark store tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_bookmark_store.cpp harness/BookmarkStore.cpp -o /tmp/test-bookmark-store
+          /tmp/test-bookmark-store
+      - name: Check bookmark wiring and legacy migration boundary
+        run: python3 tests/shell/check_bookmark_wiring.py
+
+  history-store:
+    name: 时间戳历史 / Timestamped history
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run WinRT-free history store tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_history_store.cpp harness/HistoryStore.cpp -o /tmp/test-history-store
+          /tmp/test-history-store
+      - name: Check history migration, timestamps, and stable-ID deletion wiring
+        run: python3 tests/shell/check_history_wiring.py
+
+  download-state:
+    name: 下载重试状态 / Download retry state
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run download state machine tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_download_state.cpp harness/DownloadState.cpp -o /tmp/test-download-state
+          /tmp/test-download-state
+      - name: Check retry, persistence, ABI, and partial-file wiring
+        run: python3 tests/shell/check_download_wiring.py
+
+  update-checker:
+    name: 更新检查 / Stable update policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run stable release fixture tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_update_policy.cpp -o /tmp/test-update-policy
+          /tmp/test-update-policy tests/shell/fixtures/update
+      - name: Check canonical endpoint and production wiring
+        run: python3 tests/shell/check_update_wiring.py
+
+  user-agent-policy:
+    name: User-Agent 优先级 / User-Agent policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run UA precedence and toggle tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I port tests/shell/test_user_agent_policy.cpp -o /tmp/test-user-agent-policy
+          /tmp/test-user-agent-policy
+      - name: Check shell, engine, and persistence wiring
+        run: python3 tests/shell/check_user_agent_wiring.py
+
+  upload-staging:
+    name: 上传暂存 / Upload staging policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run selection and cleanup tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_upload_staging_policy.cpp -o /tmp/test-upload-staging
+          /tmp/test-upload-staging
+      - name: Check all-or-error and staging lifetime wiring
+        run: python3 tests/shell/check_upload_staging_wiring.py
+
+  home-search:
+    name: 主页搜索入口 / Home search entry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check home search entry and dark theme
+        run: python3 tests/ui/check_home_search.py
+
+  url-log:
+    name: 安全回归 / Security regressions
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run host redaction tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I harness tests/network/test_url_log.cpp -o /tmp/test-url-log
+          /tmp/test-url-log
+      - name: Check cross-origin redirect credential guard
+        run: python3 tests/network/check_redirect_credentials.py
+      - name: Check trusted error-page hardening
+        run: python3 tests/ui/check_error_page.py
+
+  ime-fixture:
+    name: IME fixture 隐私与离线约束 / IME fixture
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check synthetic-data and offline constraints
+        run: python3 tests/ime/check_fixture.py
+
+  network-provenance:
+    name: 网络运行期来源 / Network runtime provenance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check provenance generation and packaging
+        run: python3 tests/network/check_runtime_provenance.py
+
+  preview-verifier:
+    name: Preview 独立校验 / Preview verifier
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run preview verifier unit tests
+        run: python3 -m unittest discover -s tests/release -p 'test_*.py'
+
+  signing-path:
+    name: 签名路径 / Signing path
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check persistent and test signing paths
+        run: python3 tests/release/check_signing.py
+
+  publish-tag:
+    name: 发布标签校验 / Publish tag resolver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check lightweight and annotated tag handling
+        run: python3 tests/release/check_publish_tag.py
 
   docs:
     name: 文档与模板 / Docs & templates

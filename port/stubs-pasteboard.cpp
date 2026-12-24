@@ -13,12 +13,8 @@
 //   + WCDataObject::Release, so the linker reports them undefined.
 //
 // POLICY
-//   The render (layout + paint) path never touches the system clipboard. Every
-//   write/read/copy/paste here is a no-op returning empty Vector / empty String /
-//   false / the inert FileContentState. Anything that *would* mutate the clipboard
-//   asserts loudly so a real call surfaces instead of silently corrupting state;
-//   the read/query side returns benign empties because DataTransfer can legitimately
-//   probe an empty pasteboard during DOM teardown.
+//   Text is stored on the engine thread. The UWP host publishes completed
+//   writes to the system clipboard on its UI thread. Rich formats are unsupported.
 //
 //   Signatures are transcribed verbatim from the headers so the mangled names match
 //   WebCore.lib exactly:
@@ -34,6 +30,7 @@
 #include <wtf/StdLibExtras.h>
 #include <wtf/text/WTFString.h>
 
+#include <WebCore/PasteboardCustomData.h>
 #include <WebCore/Pasteboard.h>        // brings WCDataObject.h, PasteboardContext.h, COMPtr.h (PLATFORM(WIN))
 #include <WebCore/Editor.h>
 #include <WebCore/Color.h>
@@ -49,6 +46,7 @@
 
 #include <wtf/text/WTFString.h>
 #include <wtf/StdLibExtras.h>           // std::span
+#include <limits>
 #include <span>
 
 namespace WebCore {
@@ -83,6 +81,18 @@ static String& apoClipboardText()
 {
     static String text;
     return text;
+}
+
+static String& pendingClipboardWrite()
+{
+    static String pending;
+    return pending;
+}
+
+static void writeClipboardText(const String& value)
+{
+    apoClipboardText() = value;
+    pendingClipboardWrite() = value;
 }
 
 // Out-of-namespace forwarders for ApotheosisClipboard::text()/setText() at the
@@ -194,9 +204,10 @@ void Pasteboard::clear(const String&)
     apoClipboardText() = String();
 }
 
-void Pasteboard::writeString(const String&, const String&)
+void Pasteboard::writeString(const String& type, const String& value)
 {
-    // No type tag in the buffer; the plain-text slot is the only one there is.
+    if (type == "text/plain"_s)
+        writeClipboardText(value);
 }
 
 void Pasteboard::write(const Color&)
@@ -229,9 +240,15 @@ void Pasteboard::write(const PasteboardWebContent&)
     // Apotheosis: graceful no-op until the UWP Clipboard backend is added.
 }
 
-void Pasteboard::writeCustomData(const Vector<PasteboardCustomData>&)
+void Pasteboard::writeCustomData(const Vector<PasteboardCustomData>& items)
 {
-    // Apotheosis: graceful no-op until the UWP Clipboard backend is added.
+    for (const auto& item : items) {
+        String text = item.readString("text/plain"_s);
+        if (!text.isNull()) {
+            writeClipboardText(text);
+            return;
+        }
+    }
 }
 
 void Pasteboard::writeMarkup(const String&)
@@ -244,7 +261,7 @@ void Pasteboard::writePlainText(const String& text, SmartReplaceOption)
     // Apotheosis: the one write that actually carries data. Editor::performCutOrCopy
     // lands here for both copy and cut, and DOM clipboardData.setText() routes
     // through it too.
-    apoClipboardText() = text;
+    writeClipboardText(text);
 }
 
 // PLATFORM(WIN)-only layering-violation writers (FIXME in header).
@@ -259,7 +276,7 @@ void Pasteboard::writeSelection(const std::optional<SimpleRange>& range, bool, L
     // user actually selected instead of nothing.
     if (!range)
         return;
-    apoClipboardText() = plainText(*range);
+    writeClipboardText(plainText(*range));
 }
 // ----------------------------------------------------------------------------
 // Pasteboard::documentFragment — PLATFORM(WIN) layering violation. Its only
@@ -364,6 +381,26 @@ extern "C" int apoClipboardRead(char* out, int cap)
     std::memcpy(out, utf8.data(), utf8.length());
     out[utf8.length()] = '\0';
     return static_cast<int>(utf8.length());
+}
+
+extern "C" int WebCoreTakeClipboardWrite(char* outUtf8, int cap)
+{
+    String& pending = WebCore::pendingClipboardWrite();
+    if (pending.isNull())
+        return -1;
+    auto utf8 = pending.utf8();
+    if (utf8.length() >= static_cast<size_t>(std::numeric_limits<int>::max()))
+        return -2;
+    const int length = static_cast<int>(utf8.length());
+    if (!outUtf8)
+        return length;
+    if (cap <= length)
+        return -2;
+    if (length)
+        std::memcpy(outUtf8, utf8.data(), utf8.length());
+    outUtf8[length] = '\0';
+    pending = String();
+    return length;
 }
 
 extern "C" void apoClipboardWrite(const char* utf8, int len)

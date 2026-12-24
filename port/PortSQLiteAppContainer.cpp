@@ -111,24 +111,33 @@ const Replacement kReplacements[] = {
 // (winOpen 的主干:转路径 → 打开 → 读写 → 定位 → 取属性 → 加解锁 → 刷盘 → 关闭 → 删除。
 //  内存映射不在此列:SQLite 的 mmap 是可关的优化,winMapfile 失败会静默退回普通读写。)
 const char* const kRequired[] = {
-    "CreateFileW",
     "CloseHandle",
     "ReadFile",
     "WriteFile",
-    "SetFilePointer",
     "SetEndOfFile",
     "FlushFileBuffers",
-    "GetFileAttributesW",
     "GetFileAttributesExW",
-    "GetFileSize",
-    "GetFullPathNameW",
     "DeleteFileW",
-    "LockFile",
-    "UnlockFile",
     "LockFileEx",
     "UnlockFileEx",
     "GetLastError",
+#if defined(APOTHEOSIS_SQLITE_WINRT)
+    // The WinRT VFS uses these AppContainer APIs for opening, seeking, sizing and sleeping.
+    "CreateFile2",
+    "SetFilePointerEx",
+    "GetFileInformationByHandleEx",
+    "CreateEventExW",
+    "WaitForSingleObjectEx",
+#else
+    "CreateFileW",
+    "SetFilePointer",
+    "GetFileAttributesW",
+    "GetFileSize",
+    "GetFullPathNameW",
+    "LockFile",
+    "UnlockFile",
     "Sleep",
+#endif
 };
 
 bool g_installed = false;

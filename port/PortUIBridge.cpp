@@ -28,6 +28,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <mutex>
 
 namespace WebCorePort {
@@ -98,6 +99,33 @@ std::deque<PendingRequest>& inFlight()
 constexpr size_t maxQueued = 8;
 constexpr size_t maxInFlight = 8;
 
+// WebCore callbacks can synchronously dispatch DOM events, and page JavaScript
+// may re-enter this bridge (for example onchange="alert(1)"). Never invoke them
+// while g_queueMutex is held: it is deliberately non-recursive. A callback is
+// detached under the lock together with the Ref/CheckedPtr that keeps its client
+// alive, then run after the lock in the same order as the old synchronous path.
+using DeferredCallback = std::function<void()>;
+using DeferredCallbacks = std::vector<DeferredCallback>;
+
+static void deferChooserCancel(DeferredCallbacks& callbacks, RefPtr<FileChooser> chooser)
+{
+    if (chooser)
+        callbacks.emplace_back([chooser = WTF::move(chooser)] { chooser->cancelFileChoosing(); });
+}
+
+static void deferPopupHide(DeferredCallbacks& callbacks, RefPtr<PopupMenuClient> client)
+{
+    if (client)
+        callbacks.emplace_back([client = WTF::move(client)] { client->popupDidHide(); });
+}
+
+static void runDeferredCallbacks(DeferredCallbacks& callbacks)
+{
+    for (auto& callback : callbacks)
+        callback();
+    callbacks.clear();
+}
+
 // A dialog the shell never answers would park the engine thread (and with it
 // every navigation and every frame) for as long as the process lives. Suspend,
 // a torn-down window, a dialog the shell fails to show - all end with Cancel,
@@ -119,8 +147,10 @@ void appendTabSeparated(std::string& out, const String& value)
 }
 
 // Pop the oldest live request under the lock. Shared by the engine drain and the
-// UI-thread wake path.
-bool popRequestLocked(int& outKind, uint64_t& outId, std::string& outPayload, bool& outTracked)
+// UI-thread wake path. Cancellation callbacks caused by stale/overflow requests
+// are detached for the caller to run after unlocking.
+bool popRequestLocked(int& outKind, uint64_t& outId, std::string& outPayload, bool& outTracked,
+    DeferredCallbacks& deferred)
 {
     while (!queued().empty()) {
         PendingRequest request = WTF::move(queued().front());
@@ -129,8 +159,7 @@ bool popRequestLocked(int& outKind, uint64_t& outId, std::string& outPayload, bo
         // Queued before a navigation that has since happened: nobody is waiting
         // for this any more.
         if (request.generation != g_sessionGeneration) {
-            if (RefPtr chooser = request.chooser)
-                chooser->cancelFileChoosing();
+            deferChooserCancel(deferred, request.chooser);
             continue;
         }
 
@@ -138,12 +167,11 @@ bool popRequestLocked(int& outKind, uint64_t& outId, std::string& outPayload, bo
         outId = request.id;
         outPayload = request.payload;
 
-        // Alerts and new-window requests get no reply, so they never enter the
-        // in-flight set (nothing in the engine is waiting on an answer).
-        if (request.kind != UIRequestAlert && request.kind != UIRequestNewWindow) {
+        // One-way requests never enter the in-flight set.
+        if (request.kind != UIRequestAlert && request.kind != UIRequestNewWindow
+            && request.kind != UIRequestDownload && request.kind != UIRequestPdf) {
             while (inFlight().size() >= maxInFlight) {
-                if (RefPtr chooser = inFlight().front().chooser)
-                    chooser->cancelFileChoosing();
+                deferChooserCancel(deferred, inFlight().front().chooser);
                 inFlight().pop_front();
             }
             inFlight().push_back(WTF::move(request));
@@ -172,32 +200,40 @@ uint64_t enqueueFileChooser(FileChooser& chooser)
 {
     ASSERT(isMainThread());
 
-    std::lock_guard<std::mutex> lock(g_queueMutex);
-
     // A page can call click() on a file input in a loop. Drop the oldest rather
-    // than grow: the user can only answer one picker at a time anyway.
-    while (queued().size() >= maxQueued) {
-        if (RefPtr stale = queued().front().chooser)
-            stale->cancelFileChoosing();
-        queued().pop_front();
+    // than grow: the user can only answer one picker at a time anyway. Detach
+    // the oldest request first; its cancel event runs before the new request is
+    // published, preserving the old observable order without holding the mutex
+    // across page JavaScript.
+    for (;;) {
+        DeferredCallbacks deferred;
+        {
+            std::lock_guard<std::mutex> lock(g_queueMutex);
+            if (queued().size() < maxQueued) {
+                PendingRequest request;
+                request.id = g_nextRequestId++;
+                request.kind = UIRequestFileChooser;
+                request.generation = g_sessionGeneration;
+                request.chooser = &chooser;
+
+                const auto& settings = chooser.settings();
+                request.payload = settings.allowsMultipleFiles ? "1" : "0";
+                for (const auto& mimeType : settings.acceptMIMETypes)
+                    appendTabSeparated(request.payload, mimeType);
+                for (const auto& extension : settings.acceptFileExtensions)
+                    appendTabSeparated(request.payload, extension);
+
+                uint64_t id = request.id;
+                queued().push_back(WTF::move(request));
+                return id;
+            }
+            while (queued().size() >= maxQueued) {
+                deferChooserCancel(deferred, queued().front().chooser);
+                queued().pop_front();
+            }
+        }
+        runDeferredCallbacks(deferred);
     }
-
-    PendingRequest request;
-    request.id = g_nextRequestId++;
-    request.kind = UIRequestFileChooser;
-    request.generation = g_sessionGeneration;
-    request.chooser = &chooser;
-
-    const auto& settings = chooser.settings();
-    request.payload = settings.allowsMultipleFiles ? "1" : "0";
-    for (const auto& mimeType : settings.acceptMIMETypes)
-        appendTabSeparated(request.payload, mimeType);
-    for (const auto& extension : settings.acceptFileExtensions)
-        appendTabSeparated(request.payload, extension);
-
-    uint64_t id = request.id;
-    queued().push_back(WTF::move(request));
-    return id;
 }
 
 uint64_t enqueueAlert(const std::string& utf8Message)
@@ -278,31 +314,27 @@ void completeSelectPopup(uint64_t id, int listIndex)
 {
     ASSERT(isMainThread());
 
-    std::lock_guard<std::mutex> lock(g_queueMutex);
-
-    for (auto it = inFlight().begin(); it != inFlight().end(); ++it) {
-        if (it->id != id)
-            continue;
-
-        PendingRequest request = WTF::move(*it);
-        inFlight().erase(it);
-
-        RefPtr client = request.client;
-        if (!client)
-            return;
-        // The user answered, but for a page that is no longer here.
-        if (request.generation != g_sessionGeneration) {
-            client->popupDidHide();
-            return;
+    RefPtr<PopupMenuClient> client;
+    bool stale = false;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        for (auto it = inFlight().begin(); it != inFlight().end(); ++it) {
+            if (it->id != id)
+                continue;
+            client = it->client;
+            stale = it->generation != g_sessionGeneration;
+            inFlight().erase(it);
+            break;
         }
-        if (listIndex < 0) {
-            client->popupDidHide();
-            return;
-        }
-
-        client->valueChanged(static_cast<unsigned>(listIndex));
+    }
+    if (!client)
+        return;
+    // The user answered, but for a page that is no longer here.
+    if (stale || listIndex < 0) {
+        client->popupDidHide();
         return;
     }
+    client->valueChanged(static_cast<unsigned>(listIndex));
     // Unknown id: a reply for a request already dropped as stale. Not an error.
 }
 
@@ -689,33 +721,33 @@ void cancelSelectPopup(uint64_t id)
         return;
     ASSERT(isMainThread());
 
-    std::lock_guard<std::mutex> lock(g_queueMutex);
-
-    auto hideAndDrop = [](PendingRequest& request) {
-        if (RefPtr client = request.client)
-            client->popupDidHide();
-        return true;
-    };
-
-    for (auto it = queued().begin(); it != queued().end(); ++it) {
-        if (it->id != id)
-            continue;
-        hideAndDrop(*it);
-        queued().erase(it);
-        return;
+    RefPtr<PopupMenuClient> client;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        for (auto it = queued().begin(); it != queued().end(); ++it) {
+            if (it->id != id)
+                continue;
+            client = it->client;
+            queued().erase(it);
+            break;
+        }
+        if (!client) {
+            for (auto it = inFlight().begin(); it != inFlight().end(); ++it) {
+                if (it->id != id)
+                    continue;
+                client = it->client;
+                inFlight().erase(it);
+                break;
+            }
+        }
     }
-    for (auto it = inFlight().begin(); it != inFlight().end(); ++it) {
-        if (it->id != id)
-            continue;
-        hideAndDrop(*it);
-        inFlight().erase(it);
-        return;
-    }
+    if (client)
+        client->popupDidHide();
     // Unknown id: already answered. Not an error.
 }
 
 
-uint64_t enqueueNewWindow(const std::string& utf8Url)
+static uint64_t enqueueOneWayRequest(UIRequestKind kind, const std::string& message)
 {
     ASSERT(isMainThread());
     std::lock_guard<std::mutex> lock(g_queueMutex);
@@ -725,13 +757,23 @@ uint64_t enqueueNewWindow(const std::string& utf8Url)
 
     PendingRequest request;
     request.id = g_nextRequestId++;
-    request.kind = UIRequestNewWindow;
+    request.kind = kind;
     request.generation = g_sessionGeneration;
-    request.payload = utf8Url;
+    request.payload = message;
 
     uint64_t id = request.id;
     queued().push_back(WTF::move(request));
     return id;
+}
+
+uint64_t enqueueNewWindow(const std::string& utf8Url)
+{
+    return enqueueOneWayRequest(UIRequestNewWindow, utf8Url);
+}
+
+void enqueueResourceTransfer(const std::string& utf8Url, const std::string& utf8Name, bool previewPdf)
+{
+    enqueueOneWayRequest(previewPdf ? UIRequestPdf : UIRequestDownload, utf8Url + '\n' + utf8Name);
 }
 
 bool takeNextUIRequest(int& outKind, uint64_t& outId, std::string& outPayload)
@@ -741,9 +783,15 @@ bool takeNextUIRequest(int& outKind, uint64_t& outId, std::string& outPayload)
     outId = 0;
     outPayload.clear();
 
-    std::lock_guard<std::mutex> lock(g_queueMutex);
+    DeferredCallbacks deferred;
     bool tracked = false;
-    return popRequestLocked(outKind, outId, outPayload, tracked);
+    bool popped = false;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        popped = popRequestLocked(outKind, outId, outPayload, tracked, deferred);
+    }
+    runDeferredCallbacks(deferred);
+    return popped;
 }
 
 bool takeNextUIRequestFromUIThread(int& outKind, uint64_t& outId, std::string& outPayload)
@@ -752,9 +800,15 @@ bool takeNextUIRequestFromUIThread(int& outKind, uint64_t& outId, std::string& o
     outId = 0;
     outPayload.clear();
 
-    std::lock_guard<std::mutex> lock(g_queueMutex);
+    DeferredCallbacks deferred;
     bool tracked = false;
-    return popRequestLocked(outKind, outId, outPayload, tracked);
+    bool popped = false;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        popped = popRequestLocked(outKind, outId, outPayload, tracked, deferred);
+    }
+    runDeferredCallbacks(deferred);
+    return popped;
 }
 
 int enqueueConfirm(const std::string& utf8Message)
@@ -875,70 +929,67 @@ void completeFileChooser(uint64_t id, const std::vector<std::string>& utf8Paths)
 {
     ASSERT(isMainThread());
 
-    std::lock_guard<std::mutex> lock(g_queueMutex);
-
-    for (auto it = inFlight().begin(); it != inFlight().end(); ++it) {
-        if (it->id != id)
-            continue;
-
-        PendingRequest request = WTF::move(*it);
-        inFlight().erase(it);
-
-        RefPtr chooser = request.chooser;
-        if (!chooser)
-            return;
-        // The user answered, but for a page that is no longer here.
-        if (request.generation != g_sessionGeneration) {
-            chooser->cancelFileChoosing();
-            return;
+    RefPtr<FileChooser> chooser;
+    bool stale = false;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        for (auto it = inFlight().begin(); it != inFlight().end(); ++it) {
+            if (it->id != id)
+                continue;
+            chooser = it->chooser;
+            stale = it->generation != g_sessionGeneration;
+            inFlight().erase(it);
+            break;
         }
-        if (utf8Paths.empty()) {
-            chooser->cancelFileChoosing();
-            return;
-        }
-
-        Vector<String> paths;
-        paths.reserveInitialCapacity(utf8Paths.size());
-        for (const auto& path : utf8Paths)
-            paths.append(String::fromUTF8(path.c_str()));
-
-        // Safe even if the <input> died while the picker was up: ~FileInputType
-        // calls FileChooser::invalidate(), and chooseFiles() null-checks.
-        chooser->chooseFiles(paths);
+    }
+    if (!chooser)
+        return;
+    // The user answered, but for a page that is no longer here.
+    if (stale || utf8Paths.empty()) {
+        chooser->cancelFileChoosing();
         return;
     }
+
+    Vector<String> paths;
+    paths.reserveInitialCapacity(utf8Paths.size());
+    for (const auto& path : utf8Paths)
+        paths.append(String::fromUTF8(path.c_str()));
+
+    // Safe even if the <input> died while the picker was up: ~FileInputType
+    // calls FileChooser::invalidate(), and chooseFiles() null-checks.
+    chooser->chooseFiles(paths);
     // Unknown id: a reply for a request already dropped as stale. Not an error.
 }
 
 void clearPendingUIRequests()
 {
     ASSERT(isMainThread());
-    std::lock_guard<std::mutex> lock(g_queueMutex);
-    for (auto& request : queued()) {
-        if (RefPtr chooser = request.chooser)
-            chooser->cancelFileChoosing();
-        // Apotheosis (0.2.5.15): a <select> whose popup the shell never showed
-        // must be told it is over, or the element stays in its open state.
-        if (RefPtr client = request.client)
-            client->popupDidHide();
+    DeferredCallbacks deferred;
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        for (auto& request : queued()) {
+            deferChooserCancel(deferred, request.chooser);
+            // Apotheosis (0.2.5.15): a <select> whose popup the shell never showed
+            // must be told it is over, or the element stays in its open state.
+            deferPopupHide(deferred, request.client);
+        }
+        queued().clear();
+        for (auto& request : inFlight()) {
+            deferChooserCancel(deferred, request.chooser);
+            deferPopupHide(deferred, request.client);
+        }
+        inFlight().clear();
+        // A dialog that timed out while the page went away: nobody is coming to
+        // answer it, and the parked engine (if the timeout has not fired yet) must
+        // be released rather than left waiting on a request nobody will serve.
+        if (g_dialog.active) {
+            g_dialog.answered = true;
+            g_dialog.ok = false;
+            g_dialog.text.clear();
+            g_dialogCV.notify_all();
+        }
     }
-    queued().clear();
-    for (auto& request : inFlight()) {
-        if (RefPtr chooser = request.chooser)
-            chooser->cancelFileChoosing();
-        if (RefPtr client = request.client)
-            client->popupDidHide();
-    }
-    inFlight().clear();
-    // A dialog that timed out while the page went away: nobody is coming to
-    // answer it, and the parked engine (if the timeout has not fired yet) must
-    // be released rather than left waiting on a request nobody will serve.
-    if (g_dialog.active) {
-        g_dialog.answered = true;
-        g_dialog.ok = false;
-        g_dialog.text.clear();
-        g_dialogCV.notify_all();
-    }
+    runDeferredCallbacks(deferred);
 }
 
 } // namespace WebCorePort

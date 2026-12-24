@@ -110,15 +110,29 @@ void MediaAudio::EnsureStarted()
         return;
     }
 
-    if (g_instance->m_creating || g_instance->m_failed) {
-        AudioLog("EnsureStarted: early-return (creating=" + std::to_string(g_instance->m_creating ? 1 : 0)
-                 + " failed=" + std::to_string(g_instance->m_failed ? 1 : 0) + ")");
-        return;
-    }
-
     // Nothing is playing yet (or the page only has images): 0/0 until a stream opens.
     const int sampleRate = WebCoreMediaAudioSampleRate();
     const int channels = WebCoreMediaAudioChannels();
+
+    bool resetForFormatChange = false;
+    if (g_instance->m_startupState.isCreating()) {
+        if (sampleRate > 0 && channels > 0
+            && (g_instance->m_sampleRate != sampleRate || g_instance->m_channels != channels)) {
+            AudioLog("EnsureStarted: format changed during startup -> invalidating old generation");
+            g_instance->Reset();
+            resetForFormatChange = true;
+        } else {
+            AudioLog("EnsureStarted: early-return (creating=1 failed="
+                     + std::to_string(g_instance->m_failed ? 1 : 0) + ")");
+            return;
+        }
+    }
+
+    if (g_instance->m_failed) {
+        AudioLog("EnsureStarted: early-return (creating=0 failed=1)");
+        return;
+    }
+
     if (sampleRate <= 0 || channels <= 0) {
         AudioLog("EnsureStarted: early-return (no format yet: rate=" + std::to_string(sampleRate)
                  + " ch=" + std::to_string(channels) + ")");
@@ -137,7 +151,8 @@ void MediaAudio::EnsureStarted()
     // Either the first stream or a differently-formatted one: rebuild.
     AudioLog("EnsureStarted: starting graph for " + std::to_string(sampleRate) + "Hz/"
              + std::to_string(channels) + "ch");
-    g_instance->Reset();
+    if (!resetForFormatChange)
+        g_instance->Reset();
     g_instance->StartGraphFor(sampleRate, channels);
 }
 
@@ -152,12 +167,15 @@ void MediaAudio::Stop()
 
 bool MediaAudio::IsRunning()
 {
-    return g_instance && g_instance->m_graph && g_instance->m_inputNode;
+    return g_instance && g_instance->m_graph && g_instance->m_inputNode
+        && g_instance->m_outputNode && g_instance->m_startupState.isStarted();
 }
 
 void MediaAudio::StartGraphFor(int sampleRate, int channels)
 {
-    m_creating = true;
+    if (!m_startupState.beginCreation())
+        return;
+    const auto generation = m_generation.begin();
     m_sampleRate = sampleRate;
     m_channels = channels;
 
@@ -181,18 +199,23 @@ void MediaAudio::StartGraphFor(int sampleRate, int channels)
     MediaAudio^ self = this;
     concurrency::create_task(Windows::Devices::Enumeration::DeviceInformation::FindAllAsync(
         Windows::Devices::Enumeration::DeviceClass::AudioRender))
-        .then([self, sampleRate, channels](
+        .then([self, sampleRate, channels, generation](
             concurrency::task<Windows::Devices::Enumeration::DeviceInformationCollection^> t) {
+            Windows::Devices::Enumeration::DeviceInformationCollection^ devices = nullptr;
+            try { devices = t.get(); } catch (...) { AudioLog("endpoint probe: FindAllAsync threw"); }
+            if (!self->m_generation.isCurrent(generation)) {
+                AudioLog("endpoint probe: stale generation -> ignored");
+                return;
+            }
+            if (!devices) {
+                AudioLog("endpoint probe: FindAllAsync returned null collection");
+                self->CreateGraphFor(sampleRate, channels, nullptr, generation);
+                return;
+            }
             Windows::Devices::Enumeration::DeviceInformation^ chosen = nullptr;
             Windows::Devices::Enumeration::DeviceInformation^ firstEnabled = nullptr;
             Windows::Devices::Enumeration::DeviceInformation^ nonHandset = nullptr;
             try {
-                auto devices = t.get();
-                if (!devices) {
-                    AudioLog("endpoint probe: FindAllAsync returned null collection");
-                    self->CreateGraphFor(sampleRate, channels, nullptr);
-                    return;
-                }
                 AudioLog(std::string("endpoint probe: ") + std::to_string(devices->Size)
                          + " AudioRender device(s)");
                 for (unsigned i = 0; i < devices->Size; ++i) {
@@ -226,12 +249,13 @@ void MediaAudio::StartGraphFor(int sampleRate, int channels)
             } catch (...) { AudioLog("endpoint probe: FindAllAsync threw"); }
             if (!chosen)
                 chosen = nonHandset ? nonHandset : firstEnabled;
-            self->CreateGraphFor(sampleRate, channels, chosen);
-        });
+            self->CreateGraphFor(sampleRate, channels, chosen, generation);
+        }, concurrency::task_continuation_context::use_current());
 }
 
 void MediaAudio::CreateGraphFor(int sampleRate, int channels,
-    Windows::Devices::Enumeration::DeviceInformation^ renderDevice)
+    Windows::Devices::Enumeration::DeviceInformation^ renderDevice,
+    MediaAudioGeneration::Token generation)
 {
     // AudioRenderCategory lives in Windows::Media::Render, not Windows::Media::Audio.
     auto settings = ref new AudioGraphSettings(Windows::Media::Render::AudioRenderCategory::Media);
@@ -247,26 +271,33 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
     }
 
     MediaAudio^ self = this;
-    create_task(AudioGraph::CreateAsync(settings)).then([self](task<CreateAudioGraphResult^> creation) {
-        if (self->m_graph || !self->m_creating) {
-            // Stop() ran while the graph was being created: honour it, but still make sure
-            // nothing is left running.
-            CreateAudioGraphResult^ late = nullptr;
-            try { late = creation.get(); } catch (...) { }
-            if (late && late->Status == AudioGraphCreationStatus::Success && late->Graph)
-                late->Graph->Stop();
-            self->m_creating = false;
+    create_task(AudioGraph::CreateAsync(settings)).then([self, generation](task<CreateAudioGraphResult^> creation) {
+        CreateAudioGraphResult^ result = nullptr;
+        try { result = creation.get(); } catch (...) { result = nullptr; }
+
+        if (!self->m_generation.isCurrent(generation)) {
+            // Stop/format rebuild won the race. Dispose only this late result; do not
+            // reset shared state because it may already belong to a newer generation.
+            if (result && result->Status == AudioGraphCreationStatus::Success && result->Graph)
+                result->Graph->Stop();
+            AudioLog("StartGraphFor: stale graph creation -> late graph stopped");
             return;
         }
 
-        CreateAudioGraphResult^ result = nullptr;
-        try { result = creation.get(); } catch (...) { result = nullptr; }
+        if (self->m_graph || !self->m_startupState.isCreating()) {
+            // Defensive fallback for an inconsistent current-generation state.
+            if (result && result->Status == AudioGraphCreationStatus::Success && result->Graph)
+                result->Graph->Stop();
+            self->Reset();
+            self->m_startupState.failStartup();
+            return;
+        }
 
         if (!result || result->Status != AudioGraphCreationStatus::Success || !result->Graph) {
             // Most likely cause on this device: no audio endpoint, or the App Container
             // refused the activation. Recorded rather than thrown — <video> still plays.
             self->m_failed = true;
-            self->m_creating = false;
+            self->m_startupState.failStartup();
             AudioLog(std::string("StartGraphFor: CreateAsync FAILED status=")
                      + (result ? std::to_string(static_cast<int>(result->Status)) : std::string("exception"))
                      + " -> m_failed=true (no audio; <video> still plays)");
@@ -284,15 +315,17 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
         self->m_inputNode = self->m_graph->CreateFrameInputNode(format);
         if (!self->m_inputNode) {
             self->m_failed = true;
-            self->m_creating = false;
             self->m_graph->Stop();
             self->m_graph = nullptr;
+            self->m_startupState.failStartup();
             AudioLog("StartGraphFor: CreateFrameInputNode returned null -> m_failed=true");
             return;
         }
 
         auto quantumHandler = ref new TypedEventHandler<AudioFrameInputNode^, FrameInputNodeQuantumStartedEventArgs^>(
-            [self](AudioFrameInputNode^, FrameInputNodeQuantumStartedEventArgs^ args) {
+            [self, generation](AudioFrameInputNode^, FrameInputNodeQuantumStartedEventArgs^ args) {
+                if (!self->m_generation.isCurrent(generation))
+                    return;
                 self->OnQuantumStarted(nullptr, args);
             });
         self->m_quantumToken = self->m_inputNode->QuantumStarted += quantumHandler;
@@ -311,16 +344,28 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
         //
         // Both nodes must be created and connected BEFORE graph->Start().
         create_task(self->m_graph->CreateDeviceOutputNodeAsync())
-            .then([self](task<CreateAudioDeviceOutputNodeResult^> outTask) {
+            .then([self, generation](task<CreateAudioDeviceOutputNodeResult^> outTask) {
                 CreateAudioDeviceOutputNodeResult^ outResult = nullptr;
                 try { outResult = outTask.get(); } catch (...) { outResult = nullptr; }
+                if (!self->m_generation.isCurrent(generation)) {
+                    // Reset already stopped/cleared the old graph. Dropping the late
+                    // output-node result releases it without touching the new graph.
+                    AudioLog("StartGraphFor: stale output-node creation -> ignored");
+                    return;
+                }
+                if (!self->m_graph || !self->m_inputNode || !self->m_startupState.isCreating()) {
+                    AudioLog("StartGraphFor: output-node creation has no current graph -> discarded");
+                    self->Reset();
+                    self->m_startupState.failStartup();
+                    return;
+                }
                 if (!outResult || outResult->Status != AudioDeviceNodeCreationStatus::Success
                     || !outResult->DeviceOutputNode) {
                     // Not m_failed: this is worth retrying (the endpoint can be busy or
                     // briefly unavailable). Clearing m_graph is what matters - leaving it
                     // set would make EnsureStarted's sameFormat check early-return forever,
                     // silently pinning the app to a graph that has no output.
-                    self->m_creating = false;
+                    self->m_startupState.reset();
                     AudioLog(std::string("StartGraphFor: CreateDeviceOutputNodeAsync FAILED status=")
                              + (outResult ? std::to_string(static_cast<int>(outResult->Status))
                                           : std::string("exception"))
@@ -335,22 +380,36 @@ void MediaAudio::CreateGraphFor(int sampleRate, int channels,
                     return;
                 }
                 self->m_outputNode = outResult->DeviceOutputNode;
+                self->m_startupState.markOutputReady();
                 try {
                     self->m_inputNode->AddOutgoingConnection(self->m_outputNode);
+                    self->m_startupState.markConnected();
                     AudioLog("StartGraphFor: input node CONNECTED to device output node");
                 } catch (...) {
-                    AudioLog("StartGraphFor: AddOutgoingConnection threw -> no sound");
+                    AudioLog("StartGraphFor: AddOutgoingConnection threw -> discarding unconnected graph (will retry)");
+                    self->Reset();
+                    self->m_startupState.failStartup();
+                    return;
+                }
+
+                // Defence in depth: the portable state machine must confirm both the
+                // output node and its connection before the graph is allowed to run.
+                if (!self->m_generation.isCurrent(generation) || !self->m_startupState.canStart()) {
+                    AudioLog("StartGraphFor: startup state changed or not ready -> discarding graph (will retry)");
+                    self->Reset();
+                    self->m_startupState.failStartup();
+                    return;
                 }
 
                 self->m_graph->Start();
+                self->m_startupState.markStarted();
                 self->m_quanta = 0;
                 self->m_underruns = 0;
                 self->m_lastNonEmptyQuantum = GetTickCount64();   // idle-stop reference point
                 self->m_uiDispatcher = Windows::ApplicationModel::Core::CoreApplication::MainView->Dispatcher;
-                self->m_creating = false;
                 AudioLog("StartGraphFor: graph STARTED (quantum handler hooked)");
-            });
-    });
+            }, concurrency::task_continuation_context::use_current());
+    }, concurrency::task_continuation_context::use_current());
 }
 
 void MediaAudio::OnQuantumStarted(AudioFrameInputNode^, FrameInputNodeQuantumStartedEventArgs^ args)
@@ -461,6 +520,7 @@ void MediaAudio::OnQuantumStarted(AudioFrameInputNode^, FrameInputNodeQuantumSta
 
 void MediaAudio::Reset()
 {
+    m_generation.invalidate();
     AudioLog(std::string("Reset() [quanta=") + std::to_string(m_quanta) + " underruns=" + std::to_string(m_underruns) + "]");
     if (m_inputNode) {
         if (m_quantumHooked) {
@@ -483,7 +543,7 @@ void MediaAudio::Reset()
 
     m_sampleRate = 0;
     m_channels = 0;
-    m_creating = false;
+    m_startupState.reset();
     // Apotheosis (media, 2026-10-21): clear the idle-stop state with the graph. Device log
     // showed the pair "posting Stop()" then "executing deferred Stop()" TWICE in a row
     // (23:13:27 and again 23:13:52): the handler could run once more between the post and

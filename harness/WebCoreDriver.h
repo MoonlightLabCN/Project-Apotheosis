@@ -140,6 +140,9 @@ int WebCoreGetTitle(char* buf, int len);      // last loaded page title
 // Download `url` to `outPath` via a standalone curl handle (no render; reuses the
 // CA blob). Returns the HTTP status code (e.g. 200) or negative on failure.
 int WebCoreDownload(const char* url, const char* outPath);
+// preservePartial=1 keeps the .part file on transfer/HTTP/publish failure for
+// diagnostics or a future Range retry. The legacy wrapper always cleans it up.
+int WebCoreDownloadEx(const char* url, const char* outPath, int preservePartial);
 
 // Link hit-table extracted at render time: count + rect (bitmap coords) and URL
 // of entry i. Returns 1 on success, 0 if i is out of range.
@@ -203,7 +206,14 @@ void WebCoreClearCookies();
 // Load a URL into a persistent session, then forward clicks/scroll to the live
 // document so buttons/forms/links work via real events and lazy images load on
 // scroll. All calls must be serialized on the single engine thread. 0 on success.
+// Navigation was handled by the shell (a download or an inline PDF). No pixels were written.
+enum { WEBCORE_LOAD_HANDLED = 1 };
 int WebCoreSessionLoad(const char* url, int w, int h, uint8_t* outRGBA);
+// The callback runs on the engine thread and may be called during the load pump.
+// A nonzero result cancels the load (-16) and tears down its partial session.
+typedef int (*WebCoreLoadCancellationCheck)(void* context);
+int WebCoreSessionLoadInterruptible(const char* url, int w, int h, uint8_t* outRGBA,
+                                    WebCoreLoadCancellationCheck shouldCancel, void* context);
 void WebCoreCloseSession();
 int WebCoreClickAt(int x, int y, uint8_t* outRGBA);   // (x,y) = bitmap/viewport px
 // Apotheosis (double-tap zoom, 2026-09-09): like WebCoreClickAt, but the dispatched mousedown/
@@ -213,6 +223,8 @@ int WebCoreClickAt(int x, int y, uint8_t* outRGBA);   // (x,y) = bitmap/viewport
 // not-zoomable), so the page still gets the real dblclick a two-click page expects.
 // WebCoreClickAt above is unchanged (equivalent to clickCount=1).
 int WebCoreClickAtCount(int x, int y, int clickCount, uint8_t* outRGBA);
+int WebCoreClickAtCountInterruptible(int x, int y, int clickCount, uint8_t* outRGBA,
+                                     WebCoreLoadCancellationCheck shouldCancel, void* context);
 int WebCoreScrollBy(int dx, int dy, uint8_t* outRGBA); // dx>0 right, dy>0 down
 
 // Apotheosis (instant pan): where the main frame actually is. The harness applies a touch pan to
@@ -307,6 +319,10 @@ int WebCoreLongPressAt(int x, int y, int holdMs, int flags, uint8_t* outRGBA);
 // (Editor::performCutOrCopy / Editor::paste / FrameSelection::selectAllOnDocument);
 // the clipboard buffer itself is drained/filled by the Get/Set pair. Returns 0 on
 // success, negative on the usual driver error codes (no session, busy, ...).
+// Select the word at the given viewport pixel coordinates, without a click.
+int WebCoreSelectWordAt(int x, int y, uint8_t* outRGBA);
+// Extend the selection to the tapped position, keeping the originally selected word.
+int WebCoreExtendSelectionAt(int x, int y, uint8_t* outRGBA);
 int WebCoreCopySelection(void);
 int WebCoreCutSelection(void);
 int WebCorePaste(void);
@@ -318,6 +334,10 @@ int WebCoreSelectAll(void);
 // -1 when the buffer is empty; WebCoreClipboardSetText replaces the buffer.
 int WebCoreClipboardGetText(char* outUtf8, int cap);
 int WebCoreClipboardSetText(const char* utf8);
+// A pending page/editor write, separate from text imported for paste. With outUtf8
+// null, return the byte length without consuming. An exact copy consumes it.
+// Returns -1 for no write and -2 for insufficient capacity (including the terminator).
+int WebCoreTakeClipboardWrite(char* outUtf8, int cap);
 
 // Apotheosis (pinch on map widgets, 2026-09-06): `notches` ctrl+wheel clicks at (x,y), positive =
 // wheel up = zoom in, one notch = 120 px of delta and one wheel tick (what a real mouse wheel
@@ -464,9 +484,28 @@ void WebCoreSetBottomOcclusion(int enginePx);
 int WebCoreRevealFocusedElement(void);
 
 int WebCoreGetUrl(char* buf, int len);
+enum WebCoreInputKind {
+    WebCoreInputNone, WebCoreInputText, WebCoreInputSearch, WebCoreInputEmail,
+    WebCoreInputNumber, WebCoreInputTelephone, WebCoreInputUrl, WebCoreInputPassword
+};
+int WebCoreFocusedInputKind(void);
 int WebCoreFocusedEditable();                         // 1 if an editable element is focused
 int WebCoreTypeText(const char* utf8, uint8_t* outRGBA);   // insert text into focused editable
+// Replace the old IME suffix with the new suffix in one edit/render pass.
+int WebCoreReplaceImeSuffix(const char* oldUtf8, const char* newUtf8, uint8_t* outRGBA);
+typedef struct WebCoreImeEditingState {
+    int inputKind;
+    unsigned valueLength;
+    unsigned selectionStart;
+    unsigned selectionEnd;
+} WebCoreImeEditingState;
+// Read the focused input/textarea selection using UTF-16 offsets.
+int WebCoreGetImeEditingState(WebCoreImeEditingState* out);
+// Replace a focused input/textarea range through WebCore's editing command path.
+int WebCoreReplaceImeRange(unsigned start, unsigned deleteLength, const char* utf8, uint8_t* outRGBA);
 int WebCoreKeyAction(int action, uint8_t* outRGBA);   // 0=Backspace, 1=Enter
+int WebCoreKeyActionInterruptible(int action, uint8_t* outRGBA,
+                                  WebCoreLoadCancellationCheck shouldCancel, void* context);
 void WebCoreSetUserAgentMobile(int mobile);           // 1=mobile iPhone UA (default), 0=desktop Edge UA
 void WebCoreSetUserAgentString(const char* ua);       // custom UA override (non-empty wins over mobile/desktop; empty clears)
 void WebCoreSetSpeculativePrefetch(int enabled);      // <script type="speculationrules"> prefetch, default off; sticky (live page + new sessions)
@@ -499,6 +538,21 @@ void WebCoreSetPageWidthFactor(float factor);
 // anything else ignored. DNS only: libcurl cannot open a reusable connection ahead of time (see
 // WebCoreDriver.cpp). Non-blocking (work queue), idempotent per host, engine thread.
 void WebCorePreconnect(const char* url);
+// Apotheosis: the path that actually produced the most recent frame. Read on the
+// engine thread immediately after a paint call and carry the value to the UI;
+// never infer the display path from the GPU mode captured when work was queued.
+enum WebCorePaintPath {
+    WEBCORE_PAINT_PATH_NONE = 0,
+    WEBCORE_PAINT_PATH_SOFTWARE = 1,       // Cairo RGBA buffer was filled
+    WEBCORE_PAINT_PATH_GPU_PRESENT = 2,    // checked swapBuffers direct-present
+    WEBCORE_PAINT_PATH_GPU_READBACK = 3,   // offscreen RGBA snapshot (not screen present)
+};
+int WebCoreGetLastPaintPath();
+// Direct-present failures latch software fallback until WebCoreGpuInit performs
+// an explicit context recovery. paint calls return kOK when the software frame
+// succeeds; WebCoreComposite exposes the checked GPU error instead.
+//   -24 makeContextCurrent failed; -25 swapBuffers failed;
+//   -26 GL error during present; -27 GPU present is latched unavailable.
 int WebCoreEnableCompositing();                       // M1: 1 if GPU compositing is live (root GraphicsLayer attached)
 int WebCoreGpuInit(void* nativeWindow, int w, int h); // M2: init GPU present (engine thread). nativeWindow=SwapChainPanel PropertySet IInspectable*; nullptr=offscreen(readback)
 int WebCoreComposite();                               // M2: composite current session layer tree to the window surface (swapBuffers)
