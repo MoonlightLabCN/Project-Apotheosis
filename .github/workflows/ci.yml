@@ -277,6 +277,18 @@ jobs:
       - name: Check bookmark wiring and legacy migration boundary
         run: python3 tests/shell/check_bookmark_wiring.py
 
+  update-checker:
+    name: 更新检查 / Stable update policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run stable release fixture tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_update_policy.cpp -o /tmp/test-update-policy
+          /tmp/test-update-policy tests/shell/fixtures/update
+      - name: Check canonical endpoint and production wiring
+        run: python3 tests/shell/check_update_wiring.py
+
   home-search:
     name: 主页搜索入口 / Home search entry
     runs-on: ubuntu-latest

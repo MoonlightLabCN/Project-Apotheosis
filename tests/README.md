@@ -54,6 +54,19 @@ preserve the previous document. The wiring check covers the WinRT integration
 and confirms no production bookmark write still targets the legacy TSV. These
 are local persistence tests only: they make no cloud-sync or device claims.
 
+## `shell/test_update_policy.cpp` — host stable-update tests (x64, seconds)
+
+```bash
+g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_update_policy.cpp -o /tmp/test-update-policy
+/tmp/test-update-policy tests/shell/fixtures/update
+python3 tests/shell/check_update_wiring.py
+```
+
+Fixture JSON covers newer/older/equal stable releases, preview/beta and malformed
+tag rejection, explicit `prerelease: false`, canonical repository URLs, nested
+payload fields, and production wiring. These tests do not contact GitHub or prove
+the installed app's live update dialog.
+
 ## `uibridge/` — host callback re-entry tests (x64, seconds)
 
 ```bash
