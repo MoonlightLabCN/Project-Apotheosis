@@ -174,7 +174,26 @@ private:
         return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
     }
 
-    bool ParseString(std::string& value, bool allowNonAscii = true)
+    static void AppendUtf8(std::string& value, unsigned int codePoint)
+    {
+        if (codePoint <= 0x7f) {
+            value.push_back(static_cast<char>(codePoint));
+        } else if (codePoint <= 0x7ff) {
+            value.push_back(static_cast<char>(0xc0 | (codePoint >> 6)));
+            value.push_back(static_cast<char>(0x80 | (codePoint & 0x3f)));
+        } else if (codePoint <= 0xffff) {
+            value.push_back(static_cast<char>(0xe0 | (codePoint >> 12)));
+            value.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3f)));
+            value.push_back(static_cast<char>(0x80 | (codePoint & 0x3f)));
+        } else {
+            value.push_back(static_cast<char>(0xf0 | (codePoint >> 18)));
+            value.push_back(static_cast<char>(0x80 | ((codePoint >> 12) & 0x3f)));
+            value.push_back(static_cast<char>(0x80 | ((codePoint >> 6) & 0x3f)));
+            value.push_back(static_cast<char>(0x80 | (codePoint & 0x3f)));
+        }
+    }
+
+    bool ParseString(std::string& value)
     {
         if (!Consume('"'))
             return false;
@@ -212,12 +231,25 @@ private:
                     codePoint = codePoint * 16 + static_cast<unsigned int>(
                         hex <= '9' ? hex - '0' : (hex <= 'F' ? hex - 'A' + 10 : hex - 'a' + 10));
                 }
-                if (codePoint > 0x7f) {
-                    if (!allowNonAscii)
-                        break;
-                    return false; // Known fields must remain ASCII.
+                if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+                    if (position + 6 > text.size() || text[position] != '\\' || text[position + 1] != 'u')
+                        return false;
+                    position += 2;
+                    unsigned int low = 0;
+                    for (unsigned int i = 0; i < 4; ++i) {
+                        const char hex = text[position++];
+                        if (!IsHex(hex))
+                            return false;
+                        low = low * 16 + static_cast<unsigned int>(
+                            hex <= '9' ? hex - '0' : (hex <= 'F' ? hex - 'A' + 10 : hex - 'a' + 10));
+                    }
+                    if (low < 0xdc00 || low > 0xdfff)
+                        return false;
+                    codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+                } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+                    return false;
                 }
-                value.push_back(static_cast<char>(codePoint));
+                AppendUtf8(value, codePoint);
                 break;
             }
             default:
@@ -234,7 +266,7 @@ private:
         const char c = text[position];
         if (c == '"') {
             std::string ignored;
-            return ParseString(ignored, false);
+            return ParseString(ignored);
         }
         if (c == '{' || c == '[') {
             const bool object = c == '{';
@@ -246,7 +278,7 @@ private:
             for (;;) {
                 if (object) {
                     std::string ignoredKey;
-                    if (!ParseString(ignoredKey, false))
+                    if (!ParseString(ignoredKey))
                         return false;
                     SkipWhitespace();
                     if (!Consume(':'))

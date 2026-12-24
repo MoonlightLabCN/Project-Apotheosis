@@ -67,6 +67,11 @@ int main(int argc, char** argv)
     CheckFixture(directory, "missing-prerelease.json", false, false);
     CheckFixture(directory, "malformed.json", false, false);
 
+    UpdatePolicy::LatestRelease unicodeRelease;
+    Check(UpdatePolicy::ParseLatestRelease(
+        R"({"tag_name":"v0.9.0.21","prerelease":false,"draft":false,"html_url":"https://github.com/MoonlightLabCN/Project-Apotheosis/releases/tag/v0.9.0.21","body":"caf\u00e9 \ud83d\ude80"})",
+        unicodeRelease), "escaped Unicode in unknown fields is valid JSON");
+
     const std::vector<std::string> invalidTags = {
         "", "v", "0.9.0.21", "V0.9.0.21", "v0.9.0", "v0.9.0.21.1",
         "v0.9.0.21-beta", "v0.9.0.21 ", " v0.9.0.21", "v00.9.0.21",
