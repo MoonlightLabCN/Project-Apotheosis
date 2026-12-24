@@ -223,6 +223,16 @@ jobs:
       - name: Check synchronized ABI and driver/host wiring
         run: python3 tests/gpu/check_present_wiring.py
 
+  perf-log-lifecycle:
+    name: Perf 日志生命周期 / Perf log lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run perf log lifecycle tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I port tests/perf/test_perf_log.cpp port/PortPerfLog.cpp -o /tmp/test-perf-log
+          /tmp/test-perf-log
+
   ime-range:
     name: IME range ABI / IME range editing
     runs-on: ubuntu-latest
