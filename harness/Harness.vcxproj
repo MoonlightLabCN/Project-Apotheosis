@@ -98,6 +98,7 @@
     <ClInclude Include="..\port\UserAgentPolicy.h" />
     <ClInclude Include="BookmarkStore.h" />
     <ClInclude Include="HistoryStore.h" />
+    <ClInclude Include="DownloadState.h" />
     <ClInclude Include="WebCoreDriver.h" />
     <ClInclude Include="JitProbe.h" />
     <ClInclude Include="GpuInitGuard.h" />
@@ -116,6 +117,9 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="HistoryStore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="DownloadState.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="MainPage.xaml.cpp" />

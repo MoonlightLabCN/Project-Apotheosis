@@ -140,6 +140,9 @@ int WebCoreGetTitle(char* buf, int len);      // last loaded page title
 // Download `url` to `outPath` via a standalone curl handle (no render; reuses the
 // CA blob). Returns the HTTP status code (e.g. 200) or negative on failure.
 int WebCoreDownload(const char* url, const char* outPath);
+// preservePartial=1 keeps the .part file on transfer/HTTP/publish failure for
+// diagnostics or a future Range retry. The legacy wrapper always cleans it up.
+int WebCoreDownloadEx(const char* url, const char* outPath, int preservePartial);
 
 // Link hit-table extracted at render time: count + rect (bitmap coords) and URL
 // of entry i. Returns 1 on success, 0 if i is out of range.

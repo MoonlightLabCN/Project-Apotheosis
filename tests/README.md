@@ -94,6 +94,21 @@ round trips, one-time TSV migration, corrupt/oversized documents, and atomic
 write failure preservation. These are local history tests only; no device,
 private-browsing, account, or cloud-sync behavior is claimed.
 
+## `shell/test_download_state.cpp` — host download retry tests (x64, seconds)
+
+```bash
+g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_download_state.cpp harness/DownloadState.cpp -o /tmp/test-download-state
+/tmp/test-download-state
+python3 tests/shell/check_download_wiring.py
+```
+
+Exercises Active/Completed/Failed transitions, same-ID retry, duplicate-active
+suppression by URL or filename, stale callback rejection, persisted-ID
+recovery, interrupted-download recovery, invalid inputs, and the record cap.
+Wiring checks cover atomic JSON persistence, legacy migration, UI retry, the
+synchronized download ABI, and partial-file preservation. Progress, cancellation
+and Range resume remain follow-up work; no device transfer is claimed.
+
 ## `uibridge/` — host callback re-entry tests (x64, seconds)
 
 ```bash

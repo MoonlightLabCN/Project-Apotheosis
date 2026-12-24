@@ -4552,10 +4552,15 @@ int WebCoreGetLink(int i, int* x, int* y, int* w, int* h, char* url, int len)
 // curl is already globally initialized by CurlContext (touched in SetupRuntimeEnv).
 int WebCoreDownload(const char* url, const char* outPath)
 {
+    return WebCoreDownloadEx(url, outPath, 0);
+}
+
+int WebCoreDownloadEx(const char* url, const char* outPath, int preservePartial)
+{
     if (!url || !*url || !outPath || !*outPath)
         return -1;
-    // 先写到 .part 临时文件,成功才改名到目标;失败则删除 .part。避免:① 传输中途失败残留半截
-    // 文件;② "wb" 直接截断会在新下载失败时毁掉同名旧文件。
+    // 先写到 .part 临时文件,成功才改名到目标。preservePartial 为真时失败保留
+    // .part 供诊断/后续 Range 重试;否则清理。任何情况下都不先截断最终文件。
     const int width = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, outPath, -1, nullptr, 0);
     if (width <= 1)
         return -2;
@@ -4640,20 +4645,20 @@ int WebCoreDownload(const char* url, const char* outPath)
         }
     }
     if (rc != CURLE_OK) {
-        _wremove(partPath.c_str());
+        if (!preservePartial) _wremove(partPath.c_str());
         return -100 - static_cast<int>(rc);
     }
     if (!closed) {
-        _wremove(partPath.c_str());
+        if (!preservePartial) _wremove(partPath.c_str());
         return -4;
     }
-    if (code < 200 || code >= 300) {   // HTTP 错误:不留文件
-        _wremove(partPath.c_str());
+    if (code < 200 || code >= 300) {   // HTTP 错误:默认不留文件
+        if (!preservePartial) _wremove(partPath.c_str());
         return static_cast<int>(code);
     }
     // Publish the completed file without deleting any previous destination on failure.
     if (!MoveFileExW(partPath.c_str(), destination.c_str(), replaceExisting ? MOVEFILE_REPLACE_EXISTING : 0)) {
-        _wremove(partPath.c_str());
+        if (!preservePartial) _wremove(partPath.c_str());
         return -4;
     }
     return static_cast<int>(code);

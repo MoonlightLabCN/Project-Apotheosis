@@ -2,6 +2,7 @@
 #include "MainPage.g.h"
 #include "BookmarkStore.h"
 #include "HistoryStore.h"
+#include "DownloadState.h"
 #include <vector>
 #include <string>
 #include <memory>
@@ -563,7 +564,9 @@ namespace Harness {
         void ShowDrawer(DrawerTab tab);
         void HideDrawer();
         void RebuildDrawerList();
-        void StartDownload(Platform::String^ url, const std::wstring& suggestedName = {}, bool previewPdf = false);
+        void StartDownload(Platform::String^ url, const std::wstring& suggestedName = {}, bool previewPdf = false,
+                           const std::string& retryId = {});
+        void RetryDownload(const std::string& id);
         void ShowPdf(Platform::String^ url);
         void ClosePdf();
         void LoadPdfFile(const std::wstring& path, unsigned long long generation);
@@ -587,6 +590,7 @@ namespace Harness {
         void SaveHistory();
         void RefreshHistoryProjection();
         void SaveDownloads();
+        void RefreshDownloadProjection();
         void AddHistory(const std::wstring& url, const std::wstring& title);
         bool IsBookmarked(const std::wstring& url);
 
@@ -602,6 +606,8 @@ namespace Harness {
         std::vector<Entry> m_historyList; // 历史记录(最新在前)
         HistoryStore m_historyStore;     // timestamped stable records; local-only
         std::vector<Entry> m_downloads;   // 下载
+        DownloadStateMachine m_downloadStore;
+        bool m_downloadStoreLoaded { false };
         DrawerTab m_tab { DrawerTab::Favorites };
 
         std::wstring m_currentUrl;

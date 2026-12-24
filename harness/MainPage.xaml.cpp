@@ -2405,7 +2405,77 @@ void MainPage::LoadData()
     m_historyStore.load(WideToUtf8(d + L"\\history.json"),
         WideToUtf8(d + L"\\history.tsv"), now);
     RefreshHistoryProjection();
-    m_downloads = ReadEntries(d + L"\\downloads.tsv");
+    m_downloadStoreLoaded = false;
+    {
+        using Windows::Data::Json::JsonArray;
+        using Windows::Data::Json::JsonObject;
+        const std::wstring jsonPath = d + L"\\downloads.json";
+        std::ifstream input(WideToUtf8(jsonPath), std::ios::binary | std::ios::ate);
+        if (input) {
+            const auto size = input.tellg();
+            if (size > 0 && size <= 256 * 1024) {
+                input.seekg(0);
+                std::string payload(static_cast<size_t>(size), '\0');
+                input.read(&payload[0], size);
+                input.close();
+                try {
+                    auto root = JsonObject::Parse(ref new String(Utf8ToWide(payload).c_str()));
+                    if (root->GetNamedNumber("schema") == 1) {
+                        std::vector<DownloadRecord> records;
+                        auto array = root->GetNamedArray("downloads");
+                        const unsigned count = array->Size < DownloadStateMachine::kMaxRecords
+                            ? array->Size : static_cast<unsigned>(DownloadStateMachine::kMaxRecords);
+                        for (unsigned i = 0; i < count; ++i) {
+                            auto item = array->GetAt(i)->GetObject();
+                            DownloadRecord record;
+                            record.id = WideToUtf8(std::wstring(item->GetNamedString("id")->Data()));
+                            record.url = WideToUtf8(std::wstring(item->GetNamedString("url")->Data()));
+                            record.filename = WideToUtf8(std::wstring(item->GetNamedString("filename")->Data()));
+                            const int state = static_cast<int>(item->GetNamedNumber("state"));
+                            record.errorCode = static_cast<int>(item->GetNamedNumber("errorCode"));
+                            record.bytes = static_cast<std::uint64_t>(item->GetNamedNumber("bytes"));
+                            record.updatedAt = static_cast<std::int64_t>(item->GetNamedNumber("updatedAt"));
+                            bool duplicate = false;
+                            for (const auto& prior : records) if (prior.id == record.id) duplicate = true;
+                            if (duplicate || record.id.empty() || record.url.empty() || record.filename.empty() ||
+                                state < 0 || state > 2 || record.bytes > 0xffffffffULL || record.updatedAt < 0) continue;
+                            record.state = static_cast<DownloadState>(state);
+                            records.push_back(record);
+                        }
+                        m_downloadStore = DownloadStateMachine(records);
+                        m_downloadStore.recoverInterrupted(now);
+                        m_downloadStoreLoaded = true;
+                        SaveDownloads();
+                    }
+                } catch (...) {}
+            }
+        } else {
+            std::vector<DownloadRecord> records;
+            for (const auto& entry : ReadEntries(d + L"\\downloads.tsv")) {
+                if (records.size() >= DownloadStateMachine::kMaxRecords) break;
+                if (entry.url.empty() || entry.title.empty()) continue;
+                DownloadRecord record;
+                record.id = "download-" + std::to_string(records.size() + 1);
+                record.url = WideToUtf8(entry.url);
+                record.filename = WideToUtf8(entry.title);
+                record.updatedAt = now;
+                if (entry.extra.find(L"Done") == 0 || entry.extra.find(L"已完成") == 0) {
+                    record.state = DownloadState::Completed;
+                } else {
+                    record.state = DownloadState::Failed;
+                    const auto open = entry.extra.find(L'(');
+                    const auto close = entry.extra.find(L')', open);
+                    if (open != std::wstring::npos && close != std::wstring::npos)
+                        record.errorCode = _wtoi(entry.extra.substr(open + 1, close - open - 1).c_str());
+                }
+                records.push_back(record);
+            }
+            m_downloadStore = DownloadStateMachine(records);
+            m_downloadStoreLoaded = true;
+            SaveDownloads();
+        }
+    }
+    RefreshDownloadProjection();
 }
 void MainPage::SaveBookmarks() {
     m_bookmarkStore.save();
@@ -2420,7 +2490,65 @@ void MainPage::RefreshBookmarkProjection() {
     }
 }
 void MainPage::SaveHistory() { m_historyStore.save(); }
-void MainPage::SaveDownloads() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\downloads.tsv", m_downloads); }
+void MainPage::SaveDownloads() {
+    if (!m_downloadStoreLoaded) return;
+    const std::wstring directory = LocalStateDir();
+    if (directory.empty()) return;
+    using Windows::Data::Json::JsonArray;
+    using Windows::Data::Json::JsonObject;
+    using Windows::Data::Json::JsonValue;
+    try {
+        auto root = ref new JsonObject();
+        root->SetNamedValue("schema", JsonValue::CreateNumberValue(1));
+        root->SetNamedValue("nextId", JsonValue::CreateNumberValue(static_cast<double>(m_downloadStore.nextId())));
+        auto array = ref new JsonArray();
+        for (const auto& record : m_downloadStore.records()) {
+            auto item = ref new JsonObject();
+            item->SetNamedValue("id", JsonValue::CreateStringValue(ref new String(Utf8ToWide(record.id).c_str())));
+            item->SetNamedValue("url", JsonValue::CreateStringValue(ref new String(Utf8ToWide(record.url).c_str())));
+            item->SetNamedValue("filename", JsonValue::CreateStringValue(ref new String(Utf8ToWide(record.filename).c_str())));
+            item->SetNamedValue("state", JsonValue::CreateNumberValue(static_cast<int>(record.state)));
+            item->SetNamedValue("errorCode", JsonValue::CreateNumberValue(record.errorCode));
+            item->SetNamedValue("bytes", JsonValue::CreateNumberValue(static_cast<double>(record.bytes)));
+            item->SetNamedValue("updatedAt", JsonValue::CreateNumberValue(static_cast<double>(record.updatedAt)));
+            array->Append(item);
+        }
+        root->SetNamedValue("downloads", array);
+        const std::string payload = WideToUtf8(std::wstring(root->Stringify()->Data()));
+        if (payload.size() > 256 * 1024) return;
+        const std::wstring finalPath = directory + L"\\downloads.json";
+        const std::wstring tempPath = finalPath + L".tmp";
+        {
+            std::ofstream output(tempPath, std::ios::binary | std::ios::trunc);
+            if (!output) return;
+            output.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+            output.flush();
+            if (!output) {
+                output.close();
+                DeleteFileW(tempPath.c_str());
+                return;
+            }
+        }
+        if (!MoveFileExW(tempPath.c_str(), finalPath.c_str(), MOVEFILE_REPLACE_EXISTING))
+            DeleteFileW(tempPath.c_str());
+    } catch (...) {}
+}
+
+void MainPage::RefreshDownloadProjection() {
+    m_downloads.clear();
+    for (const auto& record : m_downloadStore.records()) {
+        Entry entry;
+        entry.url = Utf8ToWide(record.url);
+        entry.title = Utf8ToWide(record.filename);
+        if (record.state == DownloadState::Active)
+            entry.extra = L8(L"下载中", L"Downloading");
+        else if (record.state == DownloadState::Completed)
+            entry.extra = W8(L"已完成  ", L"Done  ") + std::to_wstring(record.bytes / 1024) + L" KB";
+        else
+            entry.extra = W8(L"失败 (", L"Failed (") + std::to_wstring(record.errorCode) + L")";
+        m_downloads.push_back(entry);
+    }
+}
 
 static std::wstring FormatHistoryTimestamp(std::int64_t milliseconds)
 {
@@ -6053,7 +6181,25 @@ void MainPage::RebuildDrawerList()
             const auto path = directory + L"\\Downloads\\" + e.title;
             const DWORD attributes = directory.empty() || e.title != DownloadFilename(e.title)
                 ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(path.c_str());
-            if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            const DownloadState state = m_downloadStore.records()[i].state;
+            if (state == DownloadState::Failed) {
+                DrawerList->Children->Append(row);
+                const std::string id = m_downloadStore.records()[i].id;
+                auto retry = ref new Button();
+                retry->Content = L8(L"↻ 重试", L"↻ Retry");
+                retry->FontSize = 15;
+                retry->Background = ref new SolidColorBrush(Colors::Transparent);
+                retry->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0x4C, 0xAF, 0x50));
+                retry->Margin = Thickness(8, -6, 0, 8);
+                retry->Click += ref new RoutedEventHandler([self, id](Platform::Object^, RoutedEventArgs^) {
+                    MainPage^ s = self.Get(); if (!s) return;
+                    s->RetryDownload(id);
+                });
+                DrawerList->Children->Append(retry);
+                continue;
+            }
+            if (state != DownloadState::Completed || attributes == INVALID_FILE_ATTRIBUTES ||
+                (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 DrawerList->Children->Append(row);
                 continue;
             }
@@ -6158,7 +6304,8 @@ static std::wstring DownloadFilename(std::wstring name)
     return name.empty() ? L"download" : name;
 }
 
-void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggestedName, bool previewPdf)
+void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggestedName, bool previewPdf,
+                             const std::string& retryId)
 {
     const auto failed = L8(L"无法保存下载", L"Could not save download");
     const auto showFailure = [&] {
@@ -6166,6 +6313,7 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
         else TitleText->Text = failed;
     };
     if (!url) return;
+    if (!previewPdf && !m_downloadStoreLoaded) { showFailure(); return; }
     std::wstring filename = suggestedName;
     try {
         auto uri = ref new Windows::Foundation::Uri(url);
@@ -6236,25 +6384,43 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
         return;
     }
 
+    std::string downloadId = retryId;
+    if (!previewPdf) {
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        const auto started = m_downloadStore.start(ToUtf8(url), WideToUtf8(filename), now, retryId);
+        if (started != DownloadStateMachine::StartResult::Started) {
+            TitleText->Text = L8(L"该下载已在进行中", L"Download already in progress");
+            return;
+        }
+        if (retryId.empty()) {
+            for (const auto& record : m_downloadStore.records())
+                if (record.state == DownloadState::Active && record.url == ToUtf8(url) &&
+                    record.filename == WideToUtf8(filename)) downloadId = record.id;
+        }
+        RefreshDownloadProjection();
+        SaveDownloads();
+        if (Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && m_tab == DrawerTab::Downloads)
+            RebuildDrawerList();
+    }
     m_activeDownloadPaths.push_back(output);
     m_activeDownloadPaths.push_back(output + L".part");
     if (!previewPdf)
         TitleText->Text = ref new String((W8(L"下载中  ", L"Downloading  ") + filename).c_str());
     const auto generation = m_pdfGeneration;
-    const std::wstring urlText(url->Data());
     const std::string transferUrl = ToUtf8(url);
     CoreDispatcher^ dispatcher = this->Dispatcher;
     Platform::Agile<MainPage^> self(this);
     try {
-        std::thread([dispatcher, self, transferUrl, urlText, output, filename, previewPdf, generation]() {
-            const int code = WebCoreDownload(transferUrl.c_str(), WideToUtf8(output).c_str());
+        std::thread([dispatcher, self, transferUrl, output, filename, previewPdf, generation, downloadId]() {
+            const int code = WebCoreDownloadEx(transferUrl.c_str(), WideToUtf8(output).c_str(), previewPdf ? 0 : 1);
             WIN32_FILE_ATTRIBUTE_DATA attributes {};
             const bool ok = code >= 200 && code < 300
                 && GetFileAttributesExW(output.c_str(), GetFileExInfoStandard, &attributes);
             const auto length = (static_cast<unsigned long long>(attributes.nFileSizeHigh) << 32) | attributes.nFileSizeLow;
             try {
                 dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
-                    [self, urlText, output, filename, previewPdf, generation, ok, code, length]() {
+                    [self, output, filename, previewPdf, generation, ok, code, length, downloadId]() {
                         MainPage^ page = self.Get();
                         if (!page) return;
                         const auto staging = output + L".part";
@@ -6271,16 +6437,18 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
                             }
                             return;
                         }
-                        const std::wstring status = ok
-                            ? W8(L"已完成  ", L"Done  ") + std::to_wstring(length / 1024) + L" KB"
-                            : W8(L"失败 (", L"Failed (") + std::to_wstring(code) + L")";
-                        Entry entry;
-                        entry.url = urlText;
-                        entry.title = filename;
-                        entry.extra = status;
-                        page->m_downloads.insert(page->m_downloads.begin(), std::move(entry));
-                        if (page->m_downloads.size() > 100) page->m_downloads.resize(100);
+                        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count();
+                        if (ok) page->m_downloadStore.complete(downloadId, length, now);
+                        else page->m_downloadStore.fail(downloadId, code, now);
+                        page->RefreshDownloadProjection();
                         page->SaveDownloads();
+                        const DownloadRecord* finished = page->m_downloadStore.find(downloadId);
+                        const std::wstring status = finished
+                            ? (finished->state == DownloadState::Completed
+                                ? W8(L"已完成  ", L"Done  ") + std::to_wstring(finished->bytes / 1024) + L" KB"
+                                : W8(L"失败 (", L"Failed (") + std::to_wstring(finished->errorCode) + L")")
+                            : L"";
                         page->TitleText->Text = ref new String((filename + L"  " + status).c_str());
                         if (page->Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && page->m_tab == DrawerTab::Downloads)
                             page->RebuildDrawerList();
@@ -6292,8 +6460,21 @@ void MainPage::StartDownload(Platform::String^ url, const std::wstring& suggeste
     } catch (...) {
         m_activeDownloadPaths.pop_back();
         m_activeDownloadPaths.pop_back();
+        if (!previewPdf) {
+            m_downloadStore.fail(downloadId, -3, std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count());
+            RefreshDownloadProjection();
+            SaveDownloads();
+        }
         showFailure();
     }
+}
+
+void MainPage::RetryDownload(const std::string& id)
+{
+    const DownloadRecord* record = m_downloadStore.find(id);
+    if (!record || record->state != DownloadState::Failed) return;
+    StartDownload(ref new String(Utf8ToWide(record->url).c_str()), Utf8ToWide(record->filename), false, id);
 }
 
 void MainPage::ShowPdf(Platform::String^ url)
@@ -8161,7 +8342,7 @@ void MainPage::OnSettingsBtn(Platform::Object^ sender, RoutedEventArgs^)
         RefreshBookmarkProjection();
         SaveBookmarks(); TitleText->Text = L8(L"收藏已清除", L"Bookmarks cleared");
     }
-    else if (t == L"cleardl") { m_downloads.clear(); SaveDownloads(); TitleText->Text = L8(L"下载记录已清除", L"Downloads cleared"); }
+    else if (t == L"cleardl") { m_downloadStore.clear(); RefreshDownloadProjection(); SaveDownloads(); TitleText->Text = L8(L"下载记录已清除", L"Downloads cleared"); }
     else if (t == L"clearcookies") {
         WebEngine::instance().post([]() { try { WebCoreClearCookies(); } catch (...) {} });   // 引擎线程串行,不与加载互踩
         TitleText->Text = L8(L"Cookie 已清除", L"Cookies cleared");

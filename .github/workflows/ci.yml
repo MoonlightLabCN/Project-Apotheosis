@@ -301,6 +301,18 @@ jobs:
       - name: Check history migration, timestamps, and stable-ID deletion wiring
         run: python3 tests/shell/check_history_wiring.py
 
+  download-state:
+    name: 下载重试状态 / Download retry state
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run download state machine tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_download_state.cpp harness/DownloadState.cpp -o /tmp/test-download-state
+          /tmp/test-download-state
+      - name: Check retry, persistence, ABI, and partial-file wiring
+        run: python3 tests/shell/check_download_wiring.py
+
   update-checker:
     name: 更新检查 / Stable update policy
     runs-on: ubuntu-latest
