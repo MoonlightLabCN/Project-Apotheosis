@@ -2541,7 +2541,7 @@ void MainPage::RefreshDownloadProjection() {
         entry.url = Utf8ToWide(record.url);
         entry.title = Utf8ToWide(record.filename);
         if (record.state == DownloadState::Active)
-            entry.extra = L8(L"下载中", L"Downloading");
+            entry.extra = W8(L"下载中", L"Downloading");
         else if (record.state == DownloadState::Completed)
             entry.extra = W8(L"已完成  ", L"Done  ") + std::to_wstring(record.bytes / 1024) + L" KB";
         else
