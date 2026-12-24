@@ -265,6 +265,18 @@ jobs:
       - name: Check bounded atomic tab persistence
         run: python3 tests/ui/check_tab_persistence.py
 
+  bookmark-store:
+    name: 本地书签存储 / Local bookmark store
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run WinRT-free bookmark store tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_bookmark_store.cpp harness/BookmarkStore.cpp -o /tmp/test-bookmark-store
+          /tmp/test-bookmark-store
+      - name: Check bookmark wiring and legacy migration boundary
+        run: python3 tests/shell/check_bookmark_wiring.py
+
   home-search:
     name: 主页搜索入口 / Home search entry
     runs-on: ubuntu-latest

@@ -28,6 +28,7 @@
 #include <deque>
 #include <functional>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
@@ -2392,11 +2393,26 @@ void MainPage::LoadData()
 {
     std::wstring d = LocalStateDir();
     if (d.empty()) return;
-    m_bookmarks = ReadEntries(d + L"\\bookmarks.tsv");
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    m_bookmarkStore.load(WideToUtf8(d + L"\\bookmarks.json"),
+        WideToUtf8(d + L"\\bookmarks.tsv"), "local", now);
+    RefreshBookmarkProjection();
     m_historyList = ReadEntries(d + L"\\history.tsv");
     m_downloads = ReadEntries(d + L"\\downloads.tsv");
 }
-void MainPage::SaveBookmarks() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\bookmarks.tsv", m_bookmarks); }
+void MainPage::SaveBookmarks() {
+    m_bookmarkStore.save();
+}
+void MainPage::RefreshBookmarkProjection() {
+    m_bookmarks.clear();
+    for (const auto& bookmark : m_bookmarkStore.activeBookmarks()) {
+        Entry entry;
+        entry.url = Utf8ToWide(bookmark.url);
+        entry.title = Utf8ToWide(bookmark.title);
+        m_bookmarks.push_back(entry);
+    }
+}
 void MainPage::SaveHistory()   { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\history.tsv", m_historyList); }
 void MainPage::SaveDownloads() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\downloads.tsv", m_downloads); }
 
@@ -6060,8 +6076,10 @@ void MainPage::RebuildDrawerList()
             del->Margin = Thickness(8, -6, 0, 8);
             del->Click += ref new RoutedEventHandler([self, u](Platform::Object^, RoutedEventArgs^) {
                 MainPage^ s = self.Get(); if (!s) return;
-                s->m_bookmarks.erase(std::remove_if(s->m_bookmarks.begin(), s->m_bookmarks.end(),
-                    [&](const Entry& en) { return en.url == u; }), s->m_bookmarks.end());
+                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                s->m_bookmarkStore.remove(WideToUtf8(u), now);
+                s->RefreshBookmarkProjection();
                 s->SaveBookmarks(); s->RebuildDrawerList();
             });
             DrawerList->Children->Append(del);
@@ -7689,15 +7707,17 @@ void MainPage::OnAction(Platform::Object^ sender, RoutedEventArgs^)
 void MainPage::ToggleBookmark()
 {
     if (m_currentUrl.empty() || m_currentUrl == L"about:home") return;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     if (IsBookmarked(m_currentUrl)) {
-        m_bookmarks.erase(std::remove_if(m_bookmarks.begin(), m_bookmarks.end(),
-            [&](const Entry& e) { return e.url == m_currentUrl; }), m_bookmarks.end());
+        m_bookmarkStore.remove(WideToUtf8(m_currentUrl), now);
         TitleText->Text = L8(L"已取消收藏", L"Bookmark removed");
     } else {
-        Entry e; e.url = m_currentUrl; e.title = m_currentTitle.empty() ? m_currentUrl : m_currentTitle;
-        m_bookmarks.insert(m_bookmarks.begin(), e);
+        m_bookmarkStore.upsert(WideToUtf8(m_currentUrl),
+            WideToUtf8(m_currentTitle.empty() ? m_currentUrl : m_currentTitle), now);
         TitleText->Text = L8(L"已收藏", L"Bookmarked");
     }
+    RefreshBookmarkProjection();
     SaveBookmarks();
     if (Drawer->Visibility == Windows::UI::Xaml::Visibility::Visible && m_tab == DrawerTab::Favorites)
         RebuildDrawerList();
@@ -8077,7 +8097,12 @@ void MainPage::OnSettingsBtn(Platform::Object^ sender, RoutedEventArgs^)
     auto b = dynamic_cast<Button^>(sender);
     if (b) { auto tag = dynamic_cast<Platform::String^>(b->Tag); if (tag) t = std::wstring(tag->Data()); }
     if (t == L"clearhist") { m_historyList.clear(); SaveHistory(); TitleText->Text = L8(L"历史记录已清除", L"History cleared"); }
-    else if (t == L"clearfav") { m_bookmarks.clear(); SaveBookmarks(); TitleText->Text = L8(L"收藏已清除", L"Bookmarks cleared"); }
+    else if (t == L"clearfav") {
+        m_bookmarkStore.clear(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+        RefreshBookmarkProjection();
+        SaveBookmarks(); TitleText->Text = L8(L"收藏已清除", L"Bookmarks cleared");
+    }
     else if (t == L"cleardl") { m_downloads.clear(); SaveDownloads(); TitleText->Text = L8(L"下载记录已清除", L"Downloads cleared"); }
     else if (t == L"clearcookies") {
         WebEngine::instance().post([]() { try { WebCoreClearCookies(); } catch (...) {} });   // 引擎线程串行,不与加载互踩

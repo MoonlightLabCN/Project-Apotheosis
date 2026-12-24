@@ -94,6 +94,7 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="App.xaml.h" />
     <ClInclude Include="MainPage.xaml.h" />
+    <ClInclude Include="BookmarkStore.h" />
     <ClInclude Include="WebCoreDriver.h" />
     <ClInclude Include="JitProbe.h" />
     <ClInclude Include="GpuInitGuard.h" />
@@ -108,6 +109,9 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="App.xaml.cpp" />
+    <ClCompile Include="BookmarkStore.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="MainPage.xaml.cpp" />
     <!-- Apotheosis: official XAML codegen is produced by VS2017 and consumed by the v143 final build.
          xamlgen remains available only for the explicit fallback mode. -->
