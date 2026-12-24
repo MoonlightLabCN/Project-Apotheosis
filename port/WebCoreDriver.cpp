@@ -3405,7 +3405,13 @@ struct DriverGlContext {
     GLContext* context;
     unsigned glError() { return static_cast<unsigned>(::glGetError()); }
     bool makeContextCurrent() { return context->makeContextCurrent(); }
-    bool swapBuffers() { return context->swapBuffers(); }
+    bool swapBuffers()
+    {
+        // ANGLE's GLContext::swapBuffers() returns void on this port. The
+        // post-swap glGetError() in runGpuPresent is the checked failure signal.
+        context->swapBuffers();
+        return true;
+    }
 };
 
 // 直呈现:把图层树合成进默认帧缓冲(GpuInit 绑的窗口表面)并 eglSwapBuffers。返回 kOK / 负错误码。
@@ -3419,7 +3425,7 @@ static int gpuPresent(WebCore::LocalFrameView& view, int w, int h, WebCore::Grap
         gpuPresentPaint(view, w, h, root);
     });
     if (result.path != WEBCORE_PAINT_PATH_GPU_PRESENT) {
-        WriteStage("gpu-present-fallback: software latched until context recovery");
+        jitStageNote("gpu-present-fallback: software latched until context recovery");
         g_gpuActive = false;
         WebCorePort::setCompositingPathActive(false);
     }
@@ -3440,7 +3446,7 @@ static GpuPresentResult gpuPresentOrSoftware(WebCore::LocalFrameView& view, int 
         [&] { gpuPresentPaint(view, w, h, root); },
         [&] { return paintToRGBASoftware(view, w, h, outRGBA, nonWhiteOut); });
     if (result.path != WEBCORE_PAINT_PATH_GPU_PRESENT) {
-        WriteStage("gpu-present-fallback: software latched until context recovery");
+        jitStageNote("gpu-present-fallback: software latched until context recovery");
         g_gpuActive = false;
         WebCorePort::setCompositingPathActive(false);
     }
