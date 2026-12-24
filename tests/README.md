@@ -109,6 +109,20 @@ Wiring checks cover atomic JSON persistence, legacy migration, UI retry, the
 synchronized download ABI, and partial-file preservation. Progress, cancellation
 and Range resume remain follow-up work; no device transfer is claimed.
 
+## `shell/test_upload_staging_policy.cpp` — host upload staging tests (x64, seconds)
+
+```bash
+g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_upload_staging_policy.cpp -o /tmp/test-upload-staging
+/tmp/test-upload-staging
+python3 tests/shell/check_upload_staging_wiring.py
+```
+
+Covers all-success, partial-failure, all-failure, cancellation, selection order,
+count/byte bounds, ready-file retention, dispatched-file grace periods, and
+session invalidation. Wiring checks cover all-or-error submission, explicit
+errors, cleanup, orphan sweep bounds, and engine-consumption marking. Real
+picker, filesystem, and upload behavior still requires device validation.
+
 ## `uibridge/` — host callback re-entry tests (x64, seconds)
 
 ```bash

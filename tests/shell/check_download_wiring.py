@@ -13,6 +13,8 @@ abi_port = (root / "port/WebCoreDriver.h").read_text(encoding="utf-8")
 abi_host = (root / "harness/WebCoreDriver.h").read_text(encoding="utf-8")
 manifest = (root / "harness/Package.appxmanifest").read_text(encoding="utf-8")
 workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+version_match = re.search(r'<Identity[^>]*Version="(\d+)\.(\d+)\.(\d+)\.(\d+)"', manifest)
+manifest_version = tuple(map(int, version_match.groups())) if version_match else ()
 
 checks = {
     "project compiles DownloadState.cpp": '<ClCompile Include="DownloadState.cpp">' in project,
@@ -36,7 +38,8 @@ checks = {
     "C ABI headers identical": abi_port.replace("\r\n", "\n") == abi_host.replace("\r\n", "\n"),
     "legacy TSV is read-only in production": not re.search(
         r"WriteEntries\([^\n]*downloads\.tsv|ofstream[^\n]*downloads\.tsv", main),
-    "manifest version is 0.9.0.25": bool(re.search(r'<Identity[^>]*Version="0\.9\.0\.25"', manifest)),
+    "manifest version includes download retry delivery": len(manifest_version) == 4
+        and manifest_version >= (0, 9, 0, 25),
     "CI compiles and runs host tests": "tests/shell/test_download_state.cpp" in workflow
         and "check_download_wiring.py" in workflow,
 }
