@@ -25,7 +25,8 @@ checks = {
         r"WriteEntries\([^\n]*bookmarks\.tsv|ofstream[^\n]*bookmarks\.tsv", main),
     "store is network-free": not re.search(r"curl|WinRT|Windows::Web|HttpClient|https://api\.", store),
     "atomic save uses temporary replacement": 'm_finalPath + ".tmp"' in store and "replaceFile(tempPath, m_finalPath)" in store,
-    "manifest version is 0.9.0.19": bool(re.search(r'<Identity[^>]*Version="0\.9\.0\.19"', manifest)),
+    "manifest version includes bookmark store": tuple(map(int, re.search(
+        r'Version="(\d+)\.(\d+)\.(\d+)\.(\d+)"', manifest).groups())) >= (0, 9, 0, 19),
     "CI compiles and runs host tests": "tests/shell/test_bookmark_store.cpp" in workflow
         and "check_bookmark_wiring.py" in workflow,
 }
