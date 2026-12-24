@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apotheosis ARM32 DataIC stress</title>
+<link rel="stylesheet" href="/pages/common.css">
+
+<h1>ARM32 DataIC stress</h1>
+<p class="sub">Run with JIT mode 2 after a cold start. This page exercises the
+get_by_val / in_by_val slow paths that previously aliased the ArrayProfile
+pointer with the DataIC handler register.</p>
+<div id="summary">running...</div>
+<ul id="results"></ul>
+
+<script src="/pages/harness.js"></script>
+<script>
+(function () {
+  function record(name, ok, note) { T.record(name, ok, note); }
+
+  function indexedReads() {
+    var a = [1, 2, 3];
+    var missing = 0;
+    for (var i = 0; i < 4000; ++i) {
+      if (a[3 + (i & 63)] === undefined) missing++;
+      if (a[-1] === undefined) missing++;
+    }
+    record('get_by_val out-of-bounds reads stay undefined', missing === 8000,
+           'undefined reads: ' + missing + '/8000');
+  }
+
+  function inChecks() {
+    var a = [1, 2, 3];
+    var absent = 0;
+    for (var i = 0; i < 4000; ++i) {
+      if (!(64 + (i & 63) in a)) absent++;
+      if (!(-1 in a)) absent++;
+    }
+    record('in_by_val missing indexes stay false', absent === 8000,
+           'absent results: ' + absent + '/8000');
+  }
+
+  function typedReads() {
+    var a = new Uint8Array(8);
+    var missing = 0;
+    for (var i = 0; i < 4000; ++i) {
+      if (a[8 + (i & 63)] === undefined) missing++;
+    }
+    record('typed-array out-of-bounds reads stay undefined', missing === 4000,
+           'undefined reads: ' + missing + '/4000');
+  }
+
+  function churn() {
+    var keep = [];
+    for (var i = 0; i < 6000; ++i) {
+      var value = { i: i, text: 'v' + i, values: [i, i + 1, i + 2] };
+      if ((i & 7) === 0) keep.push(value.values[3]);
+      if ((i & 511) === 0) keep = [];
+    }
+    record('handler-chain churn completes', keep.length <= 8,
+           'retained slots: ' + keep.length);
+  }
+
+  indexedReads();
+  inChecks();
+  typedReads();
+  churn();
+})();
+</script>

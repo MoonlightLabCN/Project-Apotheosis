@@ -72,6 +72,9 @@ jobs:
           if (-not (Test-Path $p)) { Write-Host "::error::缺少 $p（WebKit/ 改动的唯一入库方式）"; exit 1 }
           git apply --numstat $p
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::补丁不是合法的 git diff：$p"; exit 1 }
+          $jit = '.github/scripts/apotheosis-webkit-jit.patch'
+          git apply --numstat $jit
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::补丁不是合法的 git diff：$jit"; exit 1 }
           Write-Host "patch structure OK"
 
       - name: 变更的 .ps1 必须通过语法解析
@@ -132,6 +135,14 @@ jobs:
             exit 1
           }
           Write-Host "PR base branch OK"
+
+  arm32-dataic-registers:
+    name: ARM32 DataIC 寄存器 / ARM32 DataIC registers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check GetByVal/InByVal profile register guards
+        run: python3 tests/jit/check_arm32_dataic_registers.py
 
   powershell:
     name: PowerShell 全量语法 / Syntax
