@@ -304,22 +304,14 @@ public:
 #if defined(_WIN32) || defined(_MSC_VER)
         const std::wstring widePath = utf8ToWide(path);
         if (widePath.empty()) return -1;
-        HANDLE file = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE)
-            return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
-        LARGE_INTEGER size;
-        if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 ||
-            size.QuadPart > static_cast<std::streamoff>(BookmarkStore::kMaxFileBytes)) {
-            CloseHandle(file);
-            return -1;
-        }
-        out.resize(static_cast<size_t>(size.QuadPart));
-        DWORD read = 0;
-        const bool ok = ReadFile(file, &out[0], static_cast<DWORD>(out.size()), &read, nullptr) &&
-            read == out.size();
-        CloseHandle(file);
-        return ok ? 1 : -1;
+        std::ifstream input(widePath, std::ios::binary | std::ios::ate);
+        if (!input) return 0;
+        const std::streamoff size = input.tellg();
+        if (size <= 0 || size > static_cast<std::streamoff>(BookmarkStore::kMaxFileBytes)) return -1;
+        input.seekg(0);
+        out.resize(static_cast<size_t>(size));
+        input.read(&out[0], size);
+        return input.good() || input.eof() ? 1 : -1;
 #else
         std::ifstream input(path, std::ios::binary | std::ios::ate);
         if (!input) return 0;
@@ -336,14 +328,11 @@ public:
 #if defined(_WIN32) || defined(_MSC_VER)
         const std::wstring widePath = utf8ToWide(path);
         if (widePath.empty()) return false;
-        HANDLE file = CreateFileW(widePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        DWORD written = 0;
-        const bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
-            written == bytes.size();
-        CloseHandle(file);
-        return ok;
+        std::ofstream output(widePath, std::ios::binary | std::ios::trunc);
+        if (!output) return false;
+        output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        output.flush();
+        return output.good();
 #else
         std::ofstream output(path, std::ios::binary | std::ios::trunc);
         if (!output) return false;
@@ -354,7 +343,7 @@ public:
     }
     bool replaceFile(const std::string& tempPath, const std::string& finalPath) override
     {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_MSC_VER)
         return MoveFileExW(utf8ToWide(tempPath).c_str(), utf8ToWide(finalPath).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 #else
         return std::rename(tempPath.c_str(), finalPath.c_str()) == 0;
@@ -362,7 +351,7 @@ public:
     }
     bool removeFile(const std::string& path) override
     {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_MSC_VER)
         return DeleteFileW(utf8ToWide(path).c_str()) != 0;
 #else
         return std::remove(path.c_str()) == 0;
