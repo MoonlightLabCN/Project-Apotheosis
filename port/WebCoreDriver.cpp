@@ -1294,10 +1294,16 @@ static void crashLogWrite(const char* reason, const CONTEXT* ctxOrNull)
             g_jitDiagnosticMode, JSC::Options::useJIT() ? 1 : 0,
             JSC::Options::useBaselineJIT() ? 1 : 0,
             g_jscConfig.startExecutableMemory, g_jscConfig.endExecutableMemory);
+        std::fprintf(fp, "jit-options: dfg=%d regexp=%d forceICFailure=%d\n",
+            JSC::Options::useDFGJIT() ? 1 : 0,
+            JSC::Options::useRegExpJIT() ? 1 : 0,
+            JSC::Options::forceICFailure() ? 1 : 0);
 #endif
         std::fflush(fp);
         if (g_jitDiagnosticMode) {
+            const uintptr_t pc = ctxOrNull->Pc & ~static_cast<uintptr_t>(1);
             uintptr_t lr = ctxOrNull->Lr & ~static_cast<uintptr_t>(1);
+            crashLogBytes(fp, "pc-code", pc >= 256 ? pc - 256 : pc, 384);
             crashLogBytes(fp, "lr-code", lr >= 256 ? lr - 256 : lr, 384);
             crashLogBytes(fp, "exception-stack", ctxOrNull->Sp, 512);
             crashLogBytes(fp, "r0-data", ctxOrNull->R0, 128);
