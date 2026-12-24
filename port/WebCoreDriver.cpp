@@ -43,6 +43,7 @@
 #include "WebCoreDriver.h"
 #include "PortPerf.h"    // Apotheosis: M4 perf probes called from the port-layer clients
 #include "PortPerfLog.h" // Apotheosis: portable CSV ring + last-nav snapshot (host-tested)
+#include "PortFrameBudget.h" // Apotheosis: bounded live-frame interval/CPU/drop metrics
 
 #include <cstdint>
 #include <cctype>        // std::tolower(下载响应头大小写无关匹配 Set-Cookie)
@@ -1571,6 +1572,44 @@ static void __cdecl crashLogPureCallHandler()
 // Engine thread only, like the g_last* diagnostics above (deliberately lock-free).
 using WebCorePort::PerfRow;
 static WebCorePort::PerfLog g_perfLog;
+
+// Frame-budget CPU time is engine-thread CPU, not process CPU (raster workers and
+// the harness must not contaminate it). Read only while perf logging is enabled.
+struct PerfCpuSample {
+    FILETIME kernel { 0, 0 };
+    FILETIME user { 0, 0 };
+};
+
+static bool perfReadCpuSample(PerfCpuSample& sample)
+{
+    FILETIME created {}, exited {}, kernel {}, user {};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return false;
+    sample.kernel = kernel;
+    sample.user = user;
+    return true;
+}
+
+static double perfCpuMilliseconds(const PerfCpuSample& start, const PerfCpuSample& end)
+{
+    auto ticks = [](const FILETIME& value) {
+        return (static_cast<uint64_t>(value.dwHighDateTime) << 32) | value.dwLowDateTime;
+    };
+    const uint64_t elapsed = (ticks(end.kernel) + ticks(end.user))
+        - (ticks(start.kernel) + ticks(start.user));
+    return static_cast<double>(elapsed) / 10000.0; // 100 ns FILETIME ticks -> ms
+}
+
+static bool perfRendererForPath(WebCorePaintPath path, WebCorePort::FrameRenderer& renderer)
+{
+    if (path == WEBCORE_PAINT_PATH_GPU_PRESENT || path == WEBCORE_PAINT_PATH_GPU_READBACK)
+        renderer = WebCorePort::FrameRenderer::Gpu;
+    else if (path == WEBCORE_PAINT_PATH_SOFTWARE)
+        renderer = WebCorePort::FrameRenderer::Software;
+    else
+        return false;
+    return true;
+}
 // Apotheosis (M4 load timeline): LocalState\stage.txt, derived from crash.txt's directory in
 // WebCoreSetCrashLogPath (the same trick console.txt uses below). One human-readable
 // "timeline ..." line per navigation, so the load breakdown is legible without perf.csv.
@@ -7972,8 +8011,27 @@ int WebCoreLiveTick(uint8_t* outRGBA)
         return kErrBadArgs;
     if (!g_session || !g_session->page)
         return kErrNoSession;
-    if (g_inPump)
+    if (g_inPump) {
+        if (g_perfLog.enabled()) {
+            WebCorePort::FrameRenderer renderer = WebCorePort::FrameRenderer::Software;
+            if (perfRendererForPath(g_lastPaintPath, renderer))
+                g_perfLog.recordFrameDrop(renderer);
+        }
         return kErrBusy;
+    }
+
+    const bool framePerf = g_perfLog.enabled();
+    PerfCpuSample frameCpuStart {}, frameCpuEnd {};
+    if (framePerf)
+        perfReadCpuSample(frameCpuStart);
+    WebCorePort::FrameRenderer previousRenderer = WebCorePort::FrameRenderer::Software;
+    bool hasPreviousRenderer = false;
+    if (framePerf)
+        hasPreviousRenderer = perfRendererForPath(g_lastPaintPath, previousRenderer);
+    auto recordDroppedFrame = [&] {
+        if (framePerf && hasPreviousRenderer)
+            g_perfLog.recordFrameDrop(previousRenderer);
+    };
 
     // Apotheosis (event-driven present): the composite the last wake-up asked for starts here, so
     // re-arm the wake path. Anything invalidated from now on - including from inside this very
@@ -7995,15 +8053,21 @@ int WebCoreLiveTick(uint8_t* outRGBA)
         g_session->page->isolatedUpdateRendering();   // 推进一帧动画/rAF/IO(可能跑 JS,甚至导航/换帧)
     }
     RefPtr<LocalFrame> lf = g_session->page->localMainFrame();
-    if (!lf)
+    if (!lf) {
+        recordDroppedFrame();
         return kErrFrameGone;
+    }
     g_session->mainFrame = lf;
     RefPtr<LocalFrameView> view = lf->view();
-    if (!view)
+    if (!view) {
+        recordDroppedFrame();
         return kErrNoView;
+    }
     RefPtr<Document> doc = lf->document();
-    if (!doc)
+    if (!doc) {
+        recordDroppedFrame();
         return kErrNoDocument;
+    }
     doc->eventLoop().performMicrotaskCheckpoint(doc->vm());
     {
         PerfPhase perfLayout(&g_perfCur.styleLayout);   // M4
@@ -8022,6 +8086,7 @@ int WebCoreLiveTick(uint8_t* outRGBA)
         const double nowSec = monotonicSeconds();
         if (nowSec - g_navTickCompositeSec < kNavWakeIntervalSec) {
             WebCorePort::presentRequested();   // throttled: comes back as the next allowed wake
+            recordDroppedFrame();
             return kOK;
         }
         g_navTickCompositeSec = nowSec;
@@ -8069,6 +8134,19 @@ int WebCoreLiveTick(uint8_t* outRGBA)
     if (g_gpuActive)
         g_gpuScrollFast = true;
     const int prc = paintToRGBA(*view, g_session->w, g_session->h, outRGBA, nonWhite);
+    if (framePerf) {
+        WebCorePort::FrameRenderer renderedPath = WebCorePort::FrameRenderer::Software;
+        const bool hasRenderedPath = perfRendererForPath(g_lastPaintPath, renderedPath);
+        if (prc == kOK && hasRenderedPath) {
+            double cpuMs = -1;
+            const double frameTimestampMs = monotonicSeconds() * 1000.0;
+            if (perfReadCpuSample(frameCpuEnd))
+                cpuMs = perfCpuMilliseconds(frameCpuStart, frameCpuEnd);
+            g_perfLog.recordFrame(renderedPath, frameTimestampMs, cpuMs);
+        } else {
+            recordDroppedFrame();
+        }
+    }
     // Apotheosis (event-driven present): belt and braces for the "still dirty when the tick ended"
     // case - a repaint request that landed after gpuPresent() consumed takeNeedsPresent(), or one
     // notePendingRasterTiles() re-armed. presentRequested() is a no-op when a wake is already armed

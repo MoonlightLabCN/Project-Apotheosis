@@ -6,7 +6,8 @@
 namespace WebCorePort {
 namespace {
 
-// Column order is part of the perf.csv analysis contract. New fields are appended.
+// Column order is part of the perf.csv analysis contract. Schema 2 appends frame
+// budget fields after the original 67 columns; their indices never move.
 const char* const kPerfHeader =
     "seq,kind,url,ms_total,ms_net_commit,ms_net_load,ms_settle,ms_style_layout,ms_render_update,"
     "ms_flush,ms_backing,ms_paint,ms_readback,ms_swap,ms_blit,frames,subres_started,subres_ok,"
@@ -19,7 +20,16 @@ const char* const kPerfHeader =
     "off_js,off_parse,off_style,off_decode,off_timer,off_dispatch,off_disp_n,off_other,"
     "style_n,layout_n,timer_n,"
     "dirty_src,"
-    "tg_holes\n";
+    "tg_holes,"
+    "perf_schema,fb_frames,fb_samples,fb_p50_ms,fb_p95_ms,fb_late,fb_drops,fb_cpu_avg_ms,"
+    "fb_hist_le4,fb_hist_le8,fb_hist_le16_7,fb_hist_le33_4,fb_hist_le50,fb_hist_le100,"
+    "fb_hist_le250,fb_hist_le500,fb_hist_gt500,"
+    "fb_gpu_frames,fb_gpu_samples,fb_gpu_p50_ms,fb_gpu_p95_ms,fb_gpu_late,fb_gpu_drops,"
+    "fb_gpu_cpu_avg_ms,"
+    "fb_sw_frames,fb_sw_samples,fb_sw_p50_ms,fb_sw_p95_ms,fb_sw_late,fb_sw_drops,"
+    "fb_sw_cpu_avg_ms\n";
+
+constexpr int kPerfSchemaVersion = 2;
 
 void formatDouble(char* buf, size_t cap, double value)
 {
@@ -37,6 +47,11 @@ void formatInt(char* buf, size_t cap, int value)
         std::snprintf(buf, cap, "%d", value);
 }
 
+void formatCounter(char* buf, size_t cap, uint64_t value)
+{
+    std::snprintf(buf, cap, "%llu", static_cast<unsigned long long>(value));
+}
+
 bool isNav(const PerfRow& row)
 {
     return row.kind[0] == 'n';
@@ -52,6 +67,30 @@ FILE* openFile(const char* path, const char* mode)
 #endif
 }
 
+bool fileHasCurrentSchema(const char* path)
+{
+    FILE* fp = openFile(path, "rb");
+    if (!fp)
+        return false;
+    char header[2048] = {};
+    const bool current = std::fgets(header, sizeof header, fp) && std::strstr(header, "perf_schema");
+    std::fclose(fp);
+    return current;
+}
+
+void writeFrameMetrics(FILE* fp, const FrameMetrics& metrics)
+{
+    char frames[24], samples[24], late[24], drops[24], cpu[16], p50[16], p95[16];
+    formatCounter(frames, sizeof frames, metrics.frames);
+    formatCounter(samples, sizeof samples, metrics.samples);
+    formatCounter(late, sizeof late, metrics.late);
+    formatCounter(drops, sizeof drops, metrics.drops);
+    formatDouble(cpu, sizeof cpu, metrics.cpuAvgMs);
+    formatDouble(p50, sizeof p50, metrics.p50Ms);
+    formatDouble(p95, sizeof p95, metrics.p95Ms);
+    std::fprintf(fp, ",%s,%s,%s,%s,%s,%s,%s", frames, samples, p50, p95, late, drops, cpu);
+}
+
 } // namespace
 
 void PerfLog::setPath(const char* path)
@@ -61,6 +100,8 @@ void PerfLog::setPath(const char* path)
         m_on = false;
         m_path.clear();
         m_headerDone = false;
+        m_frameBudget.setEnabled(false);
+        m_frameBudget.reset();
         return;
     }
 
@@ -68,14 +109,11 @@ void PerfLog::setPath(const char* path)
     flush();
     m_path = path;
     m_on = true;
-    m_headerDone = false;
-    FILE* fp = nullptr;
-    fp = openFile(m_path.c_str(), "rb");
-    if (fp) {
-        std::fseek(fp, 0, SEEK_END);
-        m_headerDone = std::ftell(fp) > 0;
-        std::fclose(fp);
-    }
+    // A legacy 67-column file gets a schema-2 header appended before new rows.
+    // Re-enabling a schema-2 file keeps its existing header (no duplicate).
+    m_headerDone = fileHasCurrentSchema(m_path.c_str());
+    m_frameBudget.reset();
+    m_frameBudget.setEnabled(true);
 }
 
 void PerfLog::append(const PerfRow& row)
@@ -106,6 +144,7 @@ void PerfLog::flushLocked()
         std::fputs(kPerfHeader, fp);
         m_headerDone = true;
     }
+    const FrameBudgetSnapshot frameBudget = m_frameBudget.snapshot();
     for (int i = 0; i < m_rows; ++i) {
         const PerfRow& r = m_ring[i];
         const double values[12] = { r.total, r.netCommit, r.netLoad, r.settle, r.styleLayout,
@@ -188,7 +227,18 @@ void PerfLog::flushLocked()
         std::fprintf(fp, ",%s,%s,%s,%s", r.settleWhy, tcb, offp, pt);
         std::fprintf(fp, ",%s,%s,%s,%s,%s,%s,%s,%s",
             of[0], of[1], of[2], of[3], of[4], of[5], ofn, of[6]);
-        std::fprintf(fp, ",%s,%s,%s,%s,%s\n", pc[0], pc[1], pc[2], ds, tgh);
+        std::fprintf(fp, ",%s,%s,%s,%s,%s", pc[0], pc[1], pc[2], ds, tgh);
+        std::fprintf(fp, ",%d", kPerfSchemaVersion);
+        writeFrameMetrics(fp, frameBudget.all);
+        char histogram[9][24];
+        for (size_t k = 0; k < FrameBudget::histogramBucketCount; ++k)
+            formatCounter(histogram[k], sizeof histogram[k], frameBudget.all.histogram[k]);
+        std::fprintf(fp, ",%s,%s,%s,%s,%s,%s,%s,%s,%s",
+            histogram[0], histogram[1], histogram[2], histogram[3], histogram[4],
+            histogram[5], histogram[6], histogram[7], histogram[8]);
+        writeFrameMetrics(fp, frameBudget.gpu);
+        writeFrameMetrics(fp, frameBudget.software);
+        std::fputc('\n', fp);
     }
     std::fclose(fp);
     m_rows = 0;

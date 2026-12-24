@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include "PortFrameBudget.h"
+
 #include <string>
 
 namespace WebCorePort {
@@ -56,6 +58,16 @@ public:
     void flush();
     int bufferedRows() const { return m_rows; }
     int lastNav(char* out, int len) const;
+    void recordFrame(FrameRenderer renderer, double timestampMs, double cpuMs)
+    {
+        if (m_on)
+            m_frameBudget.recordFrame(renderer, timestampMs, cpuMs);
+    }
+    void recordFrameDrop(FrameRenderer renderer)
+    {
+        if (m_on)
+            m_frameBudget.recordDrop(renderer);
+    }
 
 private:
     void flushLocked();
@@ -68,6 +80,7 @@ private:
     unsigned m_seq = 0;
     PerfRow m_lastNav {};
     bool m_hasLastNav = false;
+    FrameBudget m_frameBudget;
 };
 
 } // namespace WebCorePort
