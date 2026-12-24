@@ -82,6 +82,7 @@ Last updated: 2026-12-24 (Asia/Shanghai)
 
 - Persistent trusted signing PFX/password are not present in the repository. Until securely configured, previews must be clearly marked test-signed and cannot be claimed as verified in-place upgrades.
 - Real-device behavior, GPU/JIT execution, website compatibility, OAuth account interaction, and upgrade installation require maintainer/device validation.
+- The apple.com JIT crash remains blocked on device evidence: exact URL, JIT mode 1/2, and `LocalState\crash.txt`, `stage.txt`, `jitdiag.txt`, `settings.ini`, `browse-log.txt`. The latest diagnostic preview is [`preview-0.9.0.27-51551777750`](https://github.com/MoonlightLabCN/Project-Apotheosis/releases/tag/preview-0.9.0.27-51551777750); no root cause or crash fix is claimed.
 - MobileCore cloud sync remains blocked pending an Apotheosis OAuth client registration and the missing sync response/conflict contract documented in [`P4-MOBILECORE-CONTRACT.md`](P4-MOBILECORE-CONTRACT.md).
 
 ## Local validation before P0 CI run
