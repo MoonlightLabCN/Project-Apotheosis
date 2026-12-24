@@ -95,6 +95,7 @@
     <ClInclude Include="App.xaml.h" />
     <ClInclude Include="MainPage.xaml.h" />
     <ClInclude Include="UpdatePolicy.h" />
+    <ClInclude Include="UploadStagingPolicy.h" />
     <ClInclude Include="..\port\UserAgentPolicy.h" />
     <ClInclude Include="BookmarkStore.h" />
     <ClInclude Include="HistoryStore.h" />

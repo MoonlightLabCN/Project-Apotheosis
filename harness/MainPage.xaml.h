@@ -1,6 +1,7 @@
 #pragma once
 #include "MainPage.g.h"
 #include "BookmarkStore.h"
+#include "UploadStagingPolicy.h"
 #include "HistoryStore.h"
 #include <vector>
 #include <string>
@@ -251,6 +252,9 @@ namespace Harness {
                                     unsigned long long operation = 0);
         void OnEngineUIRequest(int kind, unsigned long long id, const std::string& payload);
         void ShowFileChooser(unsigned long long id, const std::string& payload);   // <input type=file>
+        void CleanupUploadStaging(bool sweepOrphans = false);
+        void InvalidateUploadStaging();
+        void SweepUploadStagingFolder();
         void ShowScriptAlert(const std::string& message);                          // window.alert()
         void ShowScriptConfirm(unsigned long long id, const std::string& message); // window.confirm()
         void ShowScriptPrompt(unsigned long long id, const std::string& message, const std::string& defaultValue); // window.prompt()
@@ -579,6 +583,9 @@ namespace Harness {
         unsigned long long m_pdfGeneration { 0 };
         std::wstring m_pdfPath;
         std::vector<std::wstring> m_activeDownloadPaths;
+        UploadStagingPolicy::Registry m_uploadStaging;
+        unsigned long long m_uploadGeneration { 1 };
+        unsigned long long m_uploadRequestId { 0 };
 
         // ---- 数据 + 持久化 ----
         void LoadData();

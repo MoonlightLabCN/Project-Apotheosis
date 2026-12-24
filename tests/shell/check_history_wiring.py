@@ -11,6 +11,8 @@ project = (root / "harness/Harness.vcxproj").read_text(encoding="utf-8")
 store = (root / "harness/HistoryStore.cpp").read_text(encoding="utf-8")
 manifest = (root / "harness/Package.appxmanifest").read_text(encoding="utf-8")
 workflow = (root / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+version_match = re.search(r'<Identity[^>]*Version="(\d+)\.(\d+)\.(\d+)\.(\d+)"', manifest)
+manifest_version = tuple(map(int, version_match.groups())) if version_match else ()
 
 checks = {
     "project compiles HistoryStore.cpp": '<ClCompile Include="HistoryStore.cpp">' in project,
@@ -28,7 +30,8 @@ checks = {
     "store is network-free": not re.search(r"curl|WinRT|Windows::Web|HttpClient|https://api\.", store),
     "atomic save uses temporary replacement": 'm_finalPath + ".tmp"' in store
         and "replaceFile(tempPath, m_finalPath)" in store,
-    "manifest version is 0.9.0.24": bool(re.search(r'<Identity[^>]*Version="0\.9\.0\.24"', manifest)),
+    "manifest version includes timestamped history delivery": len(manifest_version) == 4
+        and manifest_version >= (0, 9, 0, 24),
     "CI compiles and runs host tests": "tests/shell/test_history_store.cpp" in workflow
         and "check_history_wiring.py" in workflow,
 }

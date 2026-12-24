@@ -1396,6 +1396,7 @@ MainPage::MainPage()
         }
     } catch (...) {}
     LoadData();
+    CleanupUploadStaging(true);
     LoadSettings();   // 搜索引擎/主页/默认UA/缩放/标签模式(在首次导航前应用)
     // OOBE:从没存过 lang(全新安装)→ 弹首启选语言浮层;否则按已选语言应用(英文则翻译整个界面)。
     if (!m_langSet) { if (OobePanel) OobePanel->Visibility = Windows::UI::Xaml::Visibility::Visible; }
@@ -1433,7 +1434,7 @@ MainPage::MainPage()
     Window::Current->VisibilityChanged += ref new Windows::UI::Xaml::WindowVisibilityChangedEventHandler(
         [this](Platform::Object^, Windows::UI::Core::VisibilityChangedEventArgs^ e) {
             m_appForeground = e->Visible;
-            if (e->Visible) StartLiveMode();
+            if (e->Visible) { CleanupUploadStaging(true); StartLiveMode(); }
             else {
                 // Apotheosis (review 2026-09-04 item 3): a manipulation cannot survive going to the
                 //   background, and its ManipulationCompleted may never arrive. Before this, the
@@ -2694,6 +2695,7 @@ void MainPage::NavigateTo(Platform::String^ url, bool pushHistory, bool allowGpu
         return;
     }
     SignalNavigationCancellation();
+    InvalidateUploadStaging();
     m_interacting = false;
     if (m_loadWatchdog) m_loadWatchdog->Stop();
     if (!m_pendingFirstNav.empty()) {
@@ -6302,6 +6304,7 @@ void MainPage::ShowPdf(Platform::String^ url)
     EndGesture(GestureEnd::Navigate);
     DismissKeyboardForOverlay();
     StopLiveMode();
+    InvalidateUploadStaging();
     m_sessionActive = false;
     UpdateScrollFab();
     WebEngine::instance().post([]() { try { WebCoreCloseSession(); } catch (...) {} });
@@ -8500,10 +8503,79 @@ void MainPage::AnswerActivePrompt(const char* answerUtf8)
 // 文件的,而 App Container 只对自己的目录有可靠的路径级访问权;picker 给的是 StorageFile
 // 的代理访问权,不等于引擎那条读路径一定通。复制一份到 LocalState\uploads 是唯一稳的做法,
 // 代价是一次磁盘拷贝(不占内存)。
+static void DeleteUploadCopies(const std::vector<UploadStagingPolicy::StagedCopy>& copies)
+{
+    for (const auto& copy : copies)
+        DeleteFileW(Utf8ToWide(copy.path).c_str());
+}
+
+void MainPage::SweepUploadStagingFolder()
+{
+    const std::wstring directory = LocalStateDir();
+    if (directory.empty()) return;
+    const std::wstring pattern = directory + L"\\uploads\\*";
+    const uint64_t now = GetTickCount64();
+    const uint64_t cutoff = now > UploadStagingPolicy::RetentionMs
+        ? now - UploadStagingPolicy::RetentionMs : 0;
+    CoreDispatcher^ dispatcher = Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+    try {
+        std::thread([dispatcher, self, pattern, cutoff]() {
+            std::vector<std::wstring> candidates;
+            WIN32_FIND_DATAW data {};
+            HANDLE search = FindFirstFileW(pattern.c_str(), &data);
+            if (search != INVALID_HANDLE_VALUE) {
+                unsigned scanned = 0;
+                do {
+                    if (++scanned > 128) break;
+                    if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                    ULARGE_INTEGER modified {};
+                    modified.LowPart = data.ftLastWriteTime.dwLowDateTime;
+                    modified.HighPart = data.ftLastWriteTime.dwHighDateTime;
+                    // FILETIME is 100 ns since 1601; compare in the same units.
+                    const uint64_t cutoffFileTime = cutoff == 0 ? 0
+                        : (cutoff + 11644473600000ull) * 10000ull;
+                    if (cutoff == 0 || modified.QuadPart >= cutoffFileTime) continue;
+                    candidates.push_back(std::wstring(data.cFileName));
+                } while (FindNextFileW(search, &data));
+                FindClose(search);
+            }
+            try {
+                dispatcher->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler(
+                    [self, candidates, cutoff]() {
+                        MainPage^ page = self.Get();
+                        if (!page || cutoff == 0) return;
+                        for (const auto& name : candidates) {
+                            const std::string path = WideToUtf8(page->LocalStateDir() + L"\\uploads\\" + name);
+                            if (!page->m_uploadStaging.Contains(path))
+                                DeleteFileW(Utf8ToWide(path).c_str());
+                        }
+                    }));
+            } catch (...) {}
+        }).detach();
+    } catch (...) {}
+}
+
+void MainPage::CleanupUploadStaging(bool sweepOrphans)
+{
+    const auto expired = m_uploadStaging.Cleanup(m_uploadGeneration, GetTickCount64());
+    std::vector<UploadStagingPolicy::StagedCopy> copies;
+    for (const auto& file : expired) copies.push_back(file.copy);
+    DeleteUploadCopies(copies);
+    if (sweepOrphans) SweepUploadStagingFolder();
+}
+
+void MainPage::InvalidateUploadStaging()
+{
+    ++m_uploadGeneration;
+    m_uploadRequestId = 0;
+    CleanupUploadStaging();
+}
+
 void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload)
 {
     // payload = "<0|1 多选>\t<accept>\t<accept>..."
-    bool multiple = (!payload.empty() && payload[0] == '1');
+    const bool multiple = (!payload.empty() && payload[0] == '1');
     std::vector<std::wstring> accepts;
     {
         size_t pos = payload.find('\t');
@@ -8516,21 +8588,124 @@ void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload
         }
     }
 
-    auto answer = [](unsigned long long reqId, std::shared_ptr<std::vector<std::wstring>> paths) {
-        // 把 N 条路径打成 "utf8\0utf8\0..." 一块缓冲交给引擎线程(C ABI 约定)。
+    CleanupUploadStaging(true);
+    const unsigned long long generation = m_uploadGeneration;
+    m_uploadRequestId = id;
+    auto batch = std::make_shared<UploadStagingPolicy::SelectionBatch>(multiple ? 0 : 1);
+    batch->SetByteBudget(UploadStagingPolicy::MaxStagedBytes - m_uploadStaging.Bytes());
+    auto finished = std::make_shared<std::atomic<bool>>(false);
+    CoreDispatcher^ dispatcher = this->Dispatcher;
+    Platform::Agile<MainPage^> self(this);
+
+    const auto postAnswer = [](unsigned long long requestId,
+        std::shared_ptr<std::vector<UploadStagingPolicy::StagedCopy>> paths) {
         auto blob = std::make_shared<std::vector<char>>();
         int count = 0;
         if (paths) {
-            for (const auto& p : *paths) {
-                std::string u8 = WideToUtf8(p);
-                blob->insert(blob->end(), u8.begin(), u8.end());
+            for (const auto& path : *paths) {
+                const std::string utf8 = path.path;
+                blob->insert(blob->end(), utf8.begin(), utf8.end());
                 blob->push_back('\0');
                 ++count;
             }
         }
-        blob->push_back('\0');   // 保证非空,c_str 式读取有终止符
-        WebEngine::instance().post([reqId, blob, count]() {
-            try { WebCoreCompleteFileChooser(reqId, blob->data(), count); } catch (...) {}
+        blob->push_back('\0');
+        WebEngine::instance().post([requestId, blob, count]() {
+            try { WebCoreCompleteFileChooser(requestId, blob->data(), count); } catch (...) {}
+        });
+    };
+
+    const auto finish = [dispatcher, self, id, generation, batch, finished, postAnswer](
+        UploadStagingPolicy::BatchSnapshot snapshot) {
+        if (snapshot.status == UploadStagingPolicy::BatchStatus::Pending) return;
+        if (finished->exchange(true)) return;
+        try {
+            dispatcher->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
+                [self, id, generation, snapshot, postAnswer]() {
+                    MainPage^ page = self.Get();
+                    if (!page) { DeleteUploadCopies(snapshot.copies); return; }
+                    if (generation != page->m_uploadGeneration) {
+                        DeleteUploadCopies(snapshot.copies);
+                        return;
+                    }
+                    if (id != page->m_uploadRequestId) {
+                        DeleteUploadCopies(snapshot.copies);
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    page->m_uploadRequestId = 0;
+                    using UploadStagingPolicy::BatchStatus;
+                    if (snapshot.status == BatchStatus::Cancelled) {
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    if (snapshot.status == BatchStatus::CopyError) {
+                        DeleteUploadCopies(snapshot.copies);
+                        page->TitleText->Text = L8(L"无法复制所选文件，未上传任何内容", L"Could not copy selected files; nothing was uploaded");
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    if (snapshot.status == BatchStatus::LimitError) {
+                        DeleteUploadCopies(snapshot.copies);
+                        page->TitleText->Text = L8(L"所选文件过多，未上传任何内容", L"Too many selected files; nothing was uploaded");
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    auto paths = std::make_shared<std::vector<UploadStagingPolicy::StagedCopy>>(snapshot.copies);
+                    if (!page->m_uploadStaging.TryAdd(snapshot.copies, generation, GetTickCount64())) {
+                        DeleteUploadCopies(snapshot.copies);
+                        page->TitleText->Text = L8(L"上传临时空间不足，未上传任何内容", L"Upload staging is full; nothing was uploaded");
+                        postAnswer(id, nullptr);
+                        return;
+                    }
+                    // Paths stay registered until the engine call consumes them,
+                    // then remain for a bounded grace period for asynchronous reads.
+                    postAnswer(id, paths);
+                    WebEngine::instance().post([dispatcher, self, generation, paths]() {
+                        try {
+                            dispatcher->RunAsync(CoreDispatcherPriority::Low, ref new DispatchedHandler(
+                                [self, generation, paths]() {
+                                    MainPage^ page = self.Get();
+                                    if (!page) return;
+                                    for (const auto& path : *paths)
+                                        page->m_uploadStaging.MarkDispatched(path.path, GetTickCount64());
+                                    if (generation != page->m_uploadGeneration) {
+                                        auto expired = page->m_uploadStaging.Cleanup(
+                                            page->m_uploadGeneration, GetTickCount64());
+                                        std::vector<UploadStagingPolicy::StagedCopy> copies;
+                                        for (const auto& file : expired) copies.push_back(file.copy);
+                                        DeleteUploadCopies(copies);
+                                    }
+                                }));
+                        } catch (...) {}
+                    });
+                }));
+        } catch (...) {
+            DeleteUploadCopies(snapshot.copies);
+        }
+    };
+
+    const auto copyOne = [batch, finish](unsigned index, Windows::Storage::StorageFile^ file,
+        Windows::Storage::StorageFolder^ folder) {
+        concurrency::create_task([file, folder, batch]() {
+            auto properties = file->GetBasicPropertiesAsync().get();
+            UploadStagingPolicy::PreparedCopy result;
+            if (!batch->ReserveBytes(properties->Size)) {
+                result.limitExceeded = true;
+                return result;
+            }
+            auto copy = file->CopyAsync(folder, file->Name,
+                Windows::Storage::NameCollisionOption::GenerateUniqueName).get();
+            result.copy.path = WideToUtf8(std::wstring(copy->Path->Data()));
+            result.copy.bytes = properties->Size;
+            return result;
+        }).then([batch, finish, index](concurrency::task<UploadStagingPolicy::PreparedCopy> task) {
+            UploadStagingPolicy::PreparedCopy prepared;
+            bool success = false;
+            try { prepared = task.get(); success = !prepared.limitExceeded; } catch (...) {}
+            if (prepared.limitExceeded) batch->RejectLimit();
+            batch->Complete(index, prepared.copy, success);
+            finish(batch->Snapshot());
         });
     };
 
@@ -8538,71 +8713,62 @@ void MainPage::ShowFileChooser(unsigned long long id, const std::string& payload
         auto picker = ref new Windows::Storage::Pickers::FileOpenPicker();
         picker->ViewMode = Windows::Storage::Pickers::PickerViewMode::List;
         picker->SuggestedStartLocation = Windows::Storage::Pickers::PickerLocationId::DocumentsLibrary;
-
-        // FileTypeFilter 不能为空,否则 picker 直接抛。只有 ".ext" 形式能直接用;
-        // MIME(image/png、image/*)这里映射不了,退化成 "*"(全部文件)——比拒绝弹窗好。
         bool anyExtension = false;
-        for (const auto& a : accepts) {
-            if (!a.empty() && a[0] == L'.') {
-                picker->FileTypeFilter->Append(ref new String(a.c_str()));
+        for (const auto& accept : accepts) {
+            if (!accept.empty() && accept[0] == L'.') {
+                picker->FileTypeFilter->Append(ref new String(accept.c_str()));
                 anyExtension = true;
             }
         }
-        if (!anyExtension)
-            picker->FileTypeFilter->Append(ref new String(L"*"));
+        if (!anyExtension) picker->FileTypeFilter->Append(ref new String(L"*"));
 
-        std::wstring uploadDir = LocalStateDir() + L"\\uploads";
-        auto uploadDirW = ref new String(uploadDir.c_str());
-
-        // LocalState\uploads:每次导航不清理(下载目录同理),用 GenerateUniqueName 防重名覆盖。
         auto localFolder = Windows::Storage::ApplicationData::Current->LocalFolder;
         concurrency::create_task(localFolder->CreateFolderAsync(ref new String(L"uploads"),
                 Windows::Storage::CreationCollisionOption::OpenIfExists))
-            .then([picker, multiple, id, answer](Windows::Storage::StorageFolder^ folder) {
-                if (!folder) { answer(id, nullptr); return; }
-
-                if (multiple) {
-                    concurrency::create_task(picker->PickMultipleFilesAsync())
-                        .then([folder, id, answer](Windows::Foundation::Collections::IVectorView<Windows::Storage::StorageFile^>^ files) {
-                            if (!files || files->Size == 0) { answer(id, nullptr); return; }
-                            auto paths = std::make_shared<std::vector<std::wstring>>();
-                            auto pending = std::make_shared<unsigned>(files->Size);
-                            for (unsigned i = 0; i < files->Size; ++i) {
-                                Windows::Storage::StorageFile^ f = files->GetAt(i);
-                                concurrency::create_task(f->CopyAsync(folder, f->Name,
-                                        Windows::Storage::NameCollisionOption::GenerateUniqueName))
-                                    .then([paths, pending, id, answer](concurrency::task<Windows::Storage::StorageFile^> t) {
-                                        try {
-                                            Windows::Storage::StorageFile^ copy = t.get();
-                                            if (copy) paths->push_back(std::wstring(copy->Path->Data()));
-                                        } catch (...) { }
-                                        // 全部拷贝完(不论成败)才回话,少一条也不能提前回。
-                                        if (--(*pending) == 0)
-                                            answer(id, paths);
-                                    });
+            .then([picker, multiple, batch, finish, copyOne](concurrency::task<Windows::Storage::StorageFolder^> task) {
+                Windows::Storage::StorageFolder^ folder = nullptr;
+                try { folder = task.get(); } catch (...) {}
+                if (!folder) {
+                    batch->Cancel();
+                    finish(batch->Snapshot());
+                    return;
+                }
+                if (!multiple) {
+                    concurrency::create_task(picker->PickSingleFileAsync())
+                        .then([folder, batch, finish, copyOne](concurrency::task<Windows::Storage::StorageFile^> task) {
+                            Windows::Storage::StorageFile^ file = nullptr;
+                            try { file = task.get(); } catch (...) {}
+                            if (!file) {
+                                batch->Cancel();
+                                finish(batch->Snapshot());
+                                return;
                             }
+                            copyOne(0, file, folder);
                         });
                     return;
                 }
-
-                concurrency::create_task(picker->PickSingleFileAsync())
-                    .then([folder, id, answer](Windows::Storage::StorageFile^ file) {
-                        if (!file) { answer(id, nullptr); return; }   // 用户取消
-                        concurrency::create_task(file->CopyAsync(folder, file->Name,
-                                Windows::Storage::NameCollisionOption::GenerateUniqueName))
-                            .then([id, answer](concurrency::task<Windows::Storage::StorageFile^> t) {
-                                auto paths = std::make_shared<std::vector<std::wstring>>();
-                                try {
-                                    Windows::Storage::StorageFile^ copy = t.get();
-                                    if (copy) paths->push_back(std::wstring(copy->Path->Data()));
-                                } catch (...) { }
-                                answer(id, paths);
-                            });
+                concurrency::create_task(picker->PickMultipleFilesAsync())
+                    .then([folder, batch, finish, copyOne](concurrency::task<Windows::Foundation::Collections::IVectorView<Windows::Storage::StorageFile^>^> task) {
+                        Windows::Foundation::Collections::IVectorView<Windows::Storage::StorageFile^>^ files = nullptr;
+                        try { files = task.get(); } catch (...) {}
+                        if (!files || files->Size == 0) {
+                            batch->Cancel();
+                            finish(batch->Snapshot());
+                            return;
+                        }
+                        if (files->Size > UploadStagingPolicy::MaxStagedFiles) {
+                            batch->RejectLimit();
+                            finish(batch->Snapshot());
+                            return;
+                        }
+                        batch->SetExpectedCount(files->Size);
+                        for (unsigned i = 0; i < files->Size; ++i)
+                            copyOne(i, files->GetAt(i), folder);
                     });
             });
     } catch (...) {
-        // picker 起不来(无 UI/权限/低内存):必须回一个取消,否则页面永远等着。
-        answer(id, nullptr);
+        batch->Cancel();
+        finish(batch->Snapshot());
     }
 }
 
