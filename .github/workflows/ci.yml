@@ -301,6 +301,18 @@ jobs:
       - name: Check canonical endpoint and production wiring
         run: python3 tests/shell/check_update_wiring.py
 
+  user-agent-policy:
+    name: User-Agent 优先级 / User-Agent policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run UA precedence and toggle tests
+        run: |
+          g++ -std=c++14 -Wall -Wextra -Werror -I port tests/shell/test_user_agent_policy.cpp -o /tmp/test-user-agent-policy
+          /tmp/test-user-agent-policy
+      - name: Check shell, engine, and persistence wiring
+        run: python3 tests/shell/check_user_agent_wiring.py
+
   home-search:
     name: 主页搜索入口 / Home search entry
     runs-on: ubuntu-latest

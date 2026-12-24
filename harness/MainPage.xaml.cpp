@@ -13,6 +13,7 @@
 #include "NavigationSecurity.h"
 #include "AddressContextActions.h"
 #include "UpdatePolicy.h"
+#include "../port/UserAgentPolicy.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -7743,10 +7744,17 @@ void MainPage::DoCopyLink()
 
 void MainPage::DoToggleUA()
 {
-    m_uaMobile = !m_uaMobile;
-    if (UaBtn) UaBtn->Content = L8(m_uaMobile ? L"\U0001F4F1 手机UA" : L"\U0001F5A5 桌面UA", m_uaMobile ? L"\U0001F4F1 Mobile UA" : L"\U0001F5A5 Desktop UA");
-    int mobile = m_uaMobile ? 1 : 0;
-    WebEngine::instance().post([mobile]() { try { WebCoreSetUserAgentMobile(mobile); } catch (...) {} });
+    UserAgentPolicy::State state;
+    state.mobile = m_uaMobile;
+    state.custom = WideToUtf8(m_uaCustom);
+    state = UserAgentPolicy::Toggle(state);
+    m_uaMobile = state.mobile;
+    m_uaCustom = Utf8ToWide(state.custom);
+    m_setUaDesktop = !m_uaMobile;
+    if (SetUaSwitch) SetUaSwitch->IsOn = m_setUaDesktop;
+    if (SetUaCustomBox) SetUaCustomBox->Text = ref new String(L"");
+    ApplyUserAgentSetting();
+    SaveSettings();
     if (!m_currentUrl.empty() && m_currentUrl != L"about:home")
         NavigateTo(ref new String(m_currentUrl.c_str()), false);   // 重载使新 UA 生效
 }
@@ -7755,18 +7763,28 @@ void MainPage::DoToggleUA()
 // 增量3:设置页(搜索引擎/主页/默认UA/缩放/标签模式)+ 清除数据 + 调试导出
 // ============================================================================
 
+void MainPage::ApplyUserAgentSetting()
+{
+    int mobile = m_uaMobile ? 1 : 0;
+    std::string ua = WideToUtf8(m_uaCustom);
+    WebEngine::instance().post([mobile, ua]() {
+        try { WebCoreSetUserAgentMobile(mobile); } catch (...) {}
+        try { WebCoreSetUserAgentString(ua.empty() ? nullptr : ua.c_str()); } catch (...) {}
+    });
+    if (UaBtn) {
+        bool en = (g_lang == L"en");
+        UaBtn->Content = ref new String(m_uaMobile ? (en ? L"\U0001F4F1 Mobile UA" : L"\U0001F4F1 手机UA")
+                                                   : (en ? L"\U0001F5A5 Desktop UA" : L"\U0001F5A5 桌面UA"));
+    }
+}
+
 void MainPage::ApplySettings()
 {
     g_searchPrefix = SearchPrefixFor(m_setSearch);
     if (m_defaultZoom < 50) m_defaultZoom = 50;
     if (m_defaultZoom > 200) m_defaultZoom = 200;
     m_uaMobile = !m_setUaDesktop;
-    int mobile = m_uaMobile ? 1 : 0;
-    std::string ua = WideToUtf8(m_uaCustom);
-    WebEngine::instance().post([mobile, ua]() {
-        try { WebCoreSetUserAgentMobile(mobile); } catch (...) {}
-        try { WebCoreSetUserAgentString(ua.empty() ? nullptr : ua.c_str()); } catch (...) {}   // 自定义 UA(空=清除回退开关)
-    });
+    ApplyUserAgentSetting();
     UpdateScrollFab();
     ApplyPrefetchSetting();
     ApplyJitSetting();
@@ -7776,11 +7794,6 @@ void MainPage::ApplySettings()
     ApplyEventPresentSetting();              // Apotheosis: registers the engine present wake-up
     ApplyHideNavBarSetting();                // Apotheosis: DISPLAY toggle, UI thread only
     ApplyHideStatusBarSetting();             // Apotheosis: DISPLAY toggle, UI thread only
-    if (UaBtn) {
-        bool en = (g_lang == L"en");
-        UaBtn->Content = ref new String(m_uaMobile ? (en ? L"\U0001F4F1 Mobile UA" : L"\U0001F4F1 手机UA")
-                                                   : (en ? L"\U0001F5A5 Desktop UA" : L"\U0001F5A5 桌面UA"));
-    }
 }
 
 void MainPage::LoadSettings()
@@ -7920,7 +7933,12 @@ void MainPage::HideSettings()
         if (h.empty() || h == L"about:home") g_homeUrl = L"about:home";
         else { if (h.rfind(L"http", 0) != 0 && h.rfind(L"about:", 0) != 0) h = L"https://" + h; g_homeUrl = h; }
     }
+    const bool uaModeChanged = SetUaSwitch && m_setUaDesktop != SetUaSwitch->IsOn;
     if (SetUaSwitch) m_setUaDesktop = SetUaSwitch->IsOn;
+    if (uaModeChanged) {
+        m_uaCustom.clear();
+        if (SetUaCustomBox) SetUaCustomBox->Text = ref new String(L"");
+    }
     if (SetZoomSlider) m_defaultZoom = (int)(SetZoomSlider->Value + 0.5);
     if (SetGpuSwitch && SetGpuSwitch->IsEnabled) m_gpuDefault = SetGpuSwitch->IsOn;
     if (SetJitModeCombo && SetJitModeCombo->SelectedIndex >= 0) m_jitMode = SetJitModeCombo->SelectedIndex;

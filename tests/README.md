@@ -67,6 +67,19 @@ tag rejection, explicit `prerelease: false`, canonical repository URLs, nested
 payload fields, and production wiring. These tests do not contact GitHub or prove
 the installed app's live update dialog.
 
+## `shell/test_user_agent_policy.cpp` — host UA policy tests (x64, seconds)
+
+```bash
+g++ -std=c++14 -Wall -Wextra -Werror -I port tests/shell/test_user_agent_policy.cpp -o /tmp/test-user-agent-policy
+/tmp/test-user-agent-policy
+python3 tests/shell/check_user_agent_wiring.py
+```
+
+Covers empty/custom/mobile/desktop precedence and repeated toggle sequences. The
+wiring check keeps shell persistence, page-load UA, and download UA on the same
+shared policy. These host tests do not prove what a remote site receives from an
+installed Lumia build.
+
 ## `uibridge/` — host callback re-entry tests (x64, seconds)
 
 ```bash

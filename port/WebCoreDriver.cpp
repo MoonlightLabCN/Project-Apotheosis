@@ -44,6 +44,7 @@
 #include "PortPerf.h"    // Apotheosis: M4 perf probes called from the port-layer clients
 #include "PortPerfLog.h" // Apotheosis: portable CSV ring + last-nav snapshot (host-tested)
 #include "PortFrameBudget.h" // Apotheosis: bounded live-frame interval/CPU/drop metrics
+#include "UserAgentPolicy.h"
 
 #include <cstdint>
 #include <cctype>        // std::tolower(下载响应头大小写无关匹配 Set-Cookie)
@@ -994,11 +995,7 @@ static size_t webcoreDownloadWrite(void* ptr, size_t size, size_t nmemb, void* s
 // 在服务端被识别成两个不同客户端(有的站点会因此拒绝或返回不同内容)。
 static const char* currentUserAgent()
 {
-    if (g_apoCustomUA[0])
-        return g_apoCustomUA;
-    if (g_apoUaMobile)
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1";
-    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0";
+    return UserAgentPolicy::Resolve(g_apoCustomUA, g_apoUaMobile);
 }
 
 // 下载过程中收到的 Set-Cookie,连同"收到它时的有效 URL"一起缓存,传输结束后再统一写回

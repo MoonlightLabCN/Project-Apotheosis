@@ -164,6 +164,7 @@ namespace Harness {
         void ApplyHideStatusBarSetting();
         void LoadSettings();
         void SaveSettings();
+        void ApplyUserAgentSetting();
         void ApplySettings();
         void ExportDebug();
         // 检测更新:后台线程拉 GitHub Releases API,比对版本;manual=true 时无更新/失败也提示。

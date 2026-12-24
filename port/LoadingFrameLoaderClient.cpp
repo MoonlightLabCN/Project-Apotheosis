@@ -34,6 +34,7 @@
 #include <WebCore/NetworkStorageSession.h>
 #include "PortNetworkStorageSession.h"   // cookie 持久化:真 storageSession
 #include "PortUIBridge.h"                // 0.2.0 target=_blank -> 壳开新标签
+#include "UserAgentPolicy.h"
 #include <WebCore/NavigationAction.h>
 #include <string>
 #include "PortPerf.h"                    // Apotheosis: M4 per-phase timing (navigation marks)
@@ -653,14 +654,7 @@ extern "C" char g_apoCustomUA[2048];  // WebCoreDriver.cpp 定义;非空则覆�
 
 String LoadingFrameLoaderClient::userAgent(const URL&) const
 {
-    // Apotheosis: 自定义 UA 优先(用户在设置里填,绕开按 UA 拦截的站点,如 microsoft)。
-    if (g_apoCustomUA[0])
-        return String::fromUTF8(g_apoCustomUA);
-    // 默认移动版 iPhone Safari UA——站点发移动布局(更窄更轻,适配 ~390px 视口)。
-    if (g_apoUaMobile)
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.4 Mobile/15E148 Safari/604.1"_s;
-    // 桌面版:用当代 Edge/Chromium UA(旧 Safari-on-Windows 串会被 microsoft 等站点拦)。
-    return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"_s;
+    return String::fromUTF8(UserAgentPolicy::Resolve(g_apoCustomUA, g_apoUaMobile));
 }
 
 void LoadingFrameLoaderClient::savePlatformDataToCachedFrame(CachedFrame*)
