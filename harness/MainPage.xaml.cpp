@@ -12,6 +12,7 @@
 #include "AddressBarModel.h"
 #include "NavigationSecurity.h"
 #include "AddressContextActions.h"
+#include "UpdatePolicy.h"
 
 #include <robuffer.h>
 #include <wrl.h>
@@ -8117,18 +8118,6 @@ void MainPage::OnSettingsBtn(Platform::Object^ sender, RoutedEventArgs^)
 // 后台线程(独立 curl,WebCoreDownload 不碰引擎 Page 状态,可离引擎线程跑)拉 GitHub Releases API,
 // 比对当前 appx 版本(Package.Current)。有新版弹对话框→可直接在本浏览器里打开发布页下载 appx 手动装。
 // manual=true:用户在设置里点的,无更新/失败也提示;false:启动静默自检,仅有新版才提示。
-static bool ParseDottedVersion(const std::string& s, int out[4])
-{
-    out[0] = out[1] = out[2] = out[3] = 0;
-    int idx = 0; long cur = 0; bool any = false;
-    for (size_t i = 0; i <= s.size() && idx < 4; ++i) {
-        if (i < s.size() && s[i] >= '0' && s[i] <= '9') { cur = cur * 10 + (s[i] - '0'); any = true; }
-        else if (i == s.size() || s[i] == '.') { out[idx++] = (int)cur; cur = 0; if (i == s.size()) break; }
-        else break;   // 非数字非点(如 tag 后缀)→ 停
-    }
-    return any;
-}
-
 void MainPage::CheckForUpdate(bool manual)
 {
     if (m_updateChecking) return;
@@ -8147,33 +8136,27 @@ void MainPage::CheckForUpdate(bool manual)
         int rc = -1;
         std::string body;
         if (!jsonPath.empty()) {
-            try { rc = WebCoreDownload(
-                "https://api.github.com/repos/Jimmyxiao2009/Project-Apotheosis/releases/latest",
-                jsonPath.c_str()); } catch (...) {}
+            try { rc = WebCoreDownload(UpdatePolicy::LatestReleasesUrl, jsonPath.c_str()); } catch (...) {}
             if (rc == 200) {
-                std::ifstream f(jsonPath, std::ios::binary);
-                if (f) { std::stringstream ss; ss << f.rdbuf(); body = ss.str(); }
+                std::ifstream f(jsonPath, std::ios::binary | std::ios::ate);
+                if (f) {
+                    const std::streamsize size = f.tellg();
+                    if (size > 0 && size <= 1024 * 1024) {
+                        body.resize(static_cast<size_t>(size));
+                        f.seekg(0);
+                        f.read(&body[0], size);
+                        if (!f) body.clear();
+                    }
+                }
             }
         }
-        // 极简 JSON 取值(取 key 后第一个带引号字符串)
-        auto pick = [&](const char* key) -> std::string {
-            std::string pat = std::string("\"") + key + "\"";
-            size_t p = body.find(pat); if (p == std::string::npos) return {};
-            p = body.find(':', p + pat.size()); if (p == std::string::npos) return {};
-            size_t a = body.find('"', p); if (a == std::string::npos) return {};
-            size_t b = body.find('"', a + 1); if (b == std::string::npos) return {};
-            return body.substr(a + 1, b - a - 1);
-        };
-        std::string tag = pick("tag_name");      // 形如 v0.1.8.4
-        std::string page = pick("html_url");     // 发布页(release 对象第一个 html_url)
-        bool ok = (rc == 200 && !tag.empty());
-        bool newer = false;
-        std::string verStr = tag;
-        if (!verStr.empty() && (verStr[0] == 'v' || verStr[0] == 'V')) verStr = verStr.substr(1);
-        if (ok) {
-            int rel[4]; ParseDottedVersion(verStr, rel);
-            for (int i = 0; i < 4; ++i) { if (rel[i] != cur[i]) { newer = rel[i] > cur[i]; break; } }
-        }
+        UpdatePolicy::LatestRelease latest;
+        const bool ok = rc == 200 && UpdatePolicy::ParseLatestRelease(body, latest);
+        UpdatePolicy::Version current;
+        for (unsigned int i = 0; i < 4; ++i) current.parts[i] = cur[i];
+        const bool newer = ok && UpdatePolicy::IsNewer(latest.version, current);
+        const std::string tag = latest.tag;
+        const std::string page = latest.htmlUrl;
         std::wstring tagW = Utf8ToWide(tag), pageW = Utf8ToWide(page);
         try {
             disp->RunAsync(CoreDispatcherPriority::Normal, ref new DispatchedHandler(
@@ -8185,7 +8168,7 @@ void MainPage::CheckForUpdate(bool manual)
                     // 有新版:提示 + 可直接在本浏览器打开发布页下载
                     s->TitleText->Text = ref new String(((g_lang == L"en" ? L"New version " : L"发现新版本 ") + tagW).c_str());
                     std::wstring target = pageW.empty()
-                        ? std::wstring(L"https://github.com/Jimmyxiao2009/Project-Apotheosis/releases/latest")
+                        ? std::wstring(UpdatePolicy::ReleasesPageUrl)
                         : pageW;
                     try {
                         auto dlg = ref new Windows::UI::Popups::MessageDialog(
