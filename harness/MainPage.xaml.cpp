@@ -8168,7 +8168,7 @@ void MainPage::CheckForUpdate(bool manual)
                     // 有新版:提示 + 可直接在本浏览器打开发布页下载
                     s->TitleText->Text = ref new String(((g_lang == L"en" ? L"New version " : L"发现新版本 ") + tagW).c_str());
                     std::wstring target = pageW.empty()
-                        ? std::wstring(UpdatePolicy::ReleasesPageUrl)
+                        ? Utf8ToWide(UpdatePolicy::ReleasesPageUrl)
                         : pageW;
                     try {
                         auto dlg = ref new Windows::UI::Popups::MessageDialog(
