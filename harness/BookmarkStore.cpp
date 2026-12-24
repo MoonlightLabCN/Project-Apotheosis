@@ -7,7 +7,7 @@
 #include <sstream>
 #include <utility>
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_MSC_VER)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -83,7 +83,7 @@ bool validUtf8(const std::string& text)
     return true;
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_MSC_VER)
 std::wstring utf8ToWide(const std::string& text)
 {
     std::wstring out;
@@ -301,7 +301,7 @@ class DefaultFileSystem final : public BookmarkStore::FileSystem {
 public:
     int readFile(const std::string& path, std::string& out) override
     {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_MSC_VER)
         const std::wstring widePath = utf8ToWide(path);
         if (widePath.empty()) return -1;
         HANDLE file = CreateFileW(widePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -333,7 +333,7 @@ public:
     }
     bool writeFile(const std::string& path, const std::string& bytes) override
     {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(_MSC_VER)
         const std::wstring widePath = utf8ToWide(path);
         if (widePath.empty()) return false;
         HANDLE file = CreateFileW(widePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
