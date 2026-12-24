@@ -5,9 +5,9 @@
 <link rel="stylesheet" href="/pages/common.css">
 
 <h1>ARM32 DataIC stress</h1>
-<p class="sub">Run with JIT mode 2 after a cold start. This page exercises the
-get_by_val / in_by_val slow paths that previously aliased the ArrayProfile
-pointer with the DataIC handler register.</p>
+<p class="sub">Run with JIT mode 2 after a cold start. This page exercises
+indexed read/write slow paths, including the known ARM32 PutByVal
+ArrayProfile/handler register case.</p>
 <div id="summary">running...</div>
 <ul id="results"></ul>
 
@@ -15,6 +15,17 @@ pointer with the DataIC handler register.</p>
 <script>
 (function () {
   function record(name, ok, note) { T.record(name, ok, note); }
+
+  function indexedWrites() {
+    var a = [1, 2, 3];
+    for (var i = 0; i < 4000; ++i) {
+      a[3 + (i & 63)] = i;
+      a[-1] = i;
+    }
+    var ok = a[3] === 0 && a[66] === 63 && a[-1] === 3999;
+    record('put_by_val out-of-bounds writes complete', ok,
+           'length=' + a.length + ', a[3]=' + a[3] + ', a[66]=' + a[66]);
+  }
 
   function indexedReads() {
     var a = [1, 2, 3];
@@ -38,16 +49,6 @@ pointer with the DataIC handler register.</p>
            'absent results: ' + absent + '/8000');
   }
 
-  function typedReads() {
-    var a = new Uint8Array(8);
-    var missing = 0;
-    for (var i = 0; i < 4000; ++i) {
-      if (a[8 + (i & 63)] === undefined) missing++;
-    }
-    record('typed-array out-of-bounds reads stay undefined', missing === 4000,
-           'undefined reads: ' + missing + '/4000');
-  }
-
   function churn() {
     var keep = [];
     for (var i = 0; i < 6000; ++i) {
@@ -59,9 +60,9 @@ pointer with the DataIC handler register.</p>
            'retained slots: ' + keep.length);
   }
 
+  indexedWrites();
   indexedReads();
   inChecks();
-  typedReads();
   churn();
 })();
 </script>

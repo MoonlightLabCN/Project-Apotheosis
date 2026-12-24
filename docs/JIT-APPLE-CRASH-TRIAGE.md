@@ -21,6 +21,11 @@ Status: awaiting device evidence for the new report. No root cause is claimed.
   reporting breakage in polymorphic call linking and property inline caches.
   Apotheosis intentionally re-enables the 2.54 ARMv7 backend, so upstream no
   longer provides a supported regression baseline for this configuration.
+- A source audit rechecked the neighboring `GetByVal` / `InByVal` register
+  sets. Their `ArrayProfile*` is the fourth typed argument and lands in r5
+  after two 64-bit `EncodedJSValue` arguments; they do not alias r9. Only
+  `PutByVal`, with three 64-bit values before the profile pointer, has the
+  confirmed r9 alias. No additional current-default defect was proven.
 
 ## Evidence to collect
 
@@ -71,28 +76,3 @@ Interpretation guide:
 Keep JIT mode `0` or `1` until the device evidence identifies the failing path.
 Do not reuse the MobileCore Store OAuth client or change unrelated JIT policy
 while triaging this crash.
-
-## Source-level defect found in the 2.54 BaselineJIT port
-
-The ARM32 `GetByVal` register set has the same class of alias as the previously
-fixed `PutByVal` case: `profileGPR` is r9, which is also `handlerGPR`. DataIC
-dispatch loads an `InlineCacheHandler*` into r9 before the slow thunk passes it
-as `ArrayProfile*`. An out-of-bounds or missing indexed read then calls
-`ArrayProfile::setOutOfBounds()`, writing flag `1 << 1` at profile offset +8.
-On ARM32 that offset is `InlineCacheHandler::m_next`, not `m_callTarget` at
-+12. The corrupted `RefPtr` can fail later during handler-chain teardown or GC.
-
-This path is reachable with `forceICFailure=true`: that option prevents new
-inline caches from being installed, but the generic DataIC slow path still
-receives the aliased profile pointer and updates its flags.
-
-The 0.9.0.28 patch moves `GetByVal::profileGPR` to the metadata register r10 on
-`WK_WINUWP && CPU(ARM_THUMB2)`, adds a no-overlap assertion including
-`handlerGPR`, and rematerializes metadata on both the fast resume and after the
-out-of-line slow thunk in `get_by_val` and `in_by_val`.
-`tests/jit/check_arm32_dataic_registers.py` guards the patch shape in CI.
-
-This is a proven source-level memory-corruption defect and a plausible crash
-mechanism, but it is not yet confirmed as the apple.com root cause. Device
-validation must compare the same URL under modes 1 and 2 and retain the new
-PC/LR bytes if a crash remains.

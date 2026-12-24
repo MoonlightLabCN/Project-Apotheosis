@@ -152,19 +152,6 @@ recovery. The wiring check keeps both C ABI headers synchronized and prevents th
 host from inferring the display surface from a stale queued GPU mode. Real
 ANGLE/SwapChainPanel behavior still requires the Lumia device tests.
 
-## `jit/` — ARM32 DataIC patch guards (host, seconds)
-
-```bash
-python3 tests/jit/check_arm32_dataic_registers.py
-```
-
-Checks that the pinned WebKit patch moves `GetByVal::profileGPR` off the ARM32
-handler register, includes `handlerGPR` in the no-overlap assertion, and
-rematerializes metadata on the fast resume and after the out-of-line slow thunk
-in both `get_by_val` and `in_by_val`. This is a structural guard for the
-source-level corruption fix; it does not replace the full ARM32 build or device
-crash validation.
-
 ## `web-platform/` — device browser tests (real device, manual)
 
 ```bash
@@ -180,9 +167,10 @@ checks. SameSite across *sites* needs two hostnames (`?alt=host:port`); two
 localhost ports are the same site, and those checks SKIP.
 
 Open `/pages/jit-dataic.html` with JIT mode 2 after a cold start to exercise
-the ARM32 `get_by_val` / `in_by_val` slow paths and handler-chain churn. A PASS
-is useful regression evidence, but it does not prove the apple.com crash is
-fixed; retain device crash logs if that site still fails.
+ARM32 indexed read/write slow paths and handler-chain churn, including the
+known `PutByVal` profile-register case. A PASS is useful regression evidence,
+but it does not prove the apple.com crash is fixed; retain device crash logs
+if that site still fails.
 
 ### 0.1.9 — network correctness
 
