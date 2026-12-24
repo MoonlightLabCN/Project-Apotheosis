@@ -80,6 +80,20 @@ wiring check keeps shell persistence, page-load UA, and download UA on the same
 shared policy. These host tests do not prove what a remote site receives from an
 installed Lumia build.
 
+## `shell/test_history_store.cpp` — host timestamped history tests (x64, seconds)
+
+```bash
+g++ -std=c++14 -Wall -Wextra -Werror -I harness tests/shell/test_history_store.cpp harness/HistoryStore.cpp -o /tmp/test-history-store
+/tmp/test-history-store
+python3 tests/shell/check_history_wiring.py
+```
+
+Exercises newest-first same-URL revisits without duplicates or ID changes,
+distinct visits, single stable-ID deletion preserving order, Unicode/control
+round trips, one-time TSV migration, corrupt/oversized documents, and atomic
+write failure preservation. These are local history tests only; no device,
+private-browsing, account, or cloud-sync behavior is claimed.
+
 ## `uibridge/` — host callback re-entry tests (x64, seconds)
 
 ```bash

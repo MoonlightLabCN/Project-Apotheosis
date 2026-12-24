@@ -31,6 +31,8 @@
 #include <functional>
 #include <algorithm>
 #include <chrono>
+#include <ctime>
+#include <cwchar>
 #include <cmath>
 #include <cstdio>
 #include <cwctype>
@@ -2400,7 +2402,9 @@ void MainPage::LoadData()
     m_bookmarkStore.load(WideToUtf8(d + L"\\bookmarks.json"),
         WideToUtf8(d + L"\\bookmarks.tsv"), "local", now);
     RefreshBookmarkProjection();
-    m_historyList = ReadEntries(d + L"\\history.tsv");
+    m_historyStore.load(WideToUtf8(d + L"\\history.json"),
+        WideToUtf8(d + L"\\history.tsv"), now);
+    RefreshHistoryProjection();
     m_downloads = ReadEntries(d + L"\\downloads.tsv");
 }
 void MainPage::SaveBookmarks() {
@@ -2415,8 +2419,34 @@ void MainPage::RefreshBookmarkProjection() {
         m_bookmarks.push_back(entry);
     }
 }
-void MainPage::SaveHistory()   { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\history.tsv", m_historyList); }
+void MainPage::SaveHistory() { m_historyStore.save(); }
 void MainPage::SaveDownloads() { std::wstring d = LocalStateDir(); if (!d.empty()) WriteEntries(d + L"\\downloads.tsv", m_downloads); }
+
+static std::wstring FormatHistoryTimestamp(std::int64_t milliseconds)
+{
+    const std::time_t seconds = static_cast<std::time_t>(milliseconds / 1000);
+    std::tm local {};
+#if defined(_WIN32) || defined(_MSC_VER)
+    if (localtime_s(&local, &seconds) != 0) return L"";
+#else
+    if (!localtime_r(&seconds, &local)) return L"";
+#endif
+    wchar_t buffer[32] = L"";
+    swprintf(buffer, 32, L"%04d-%02d-%02d %02d:%02d",
+        local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min);
+    return buffer;
+}
+
+void MainPage::RefreshHistoryProjection() {
+    m_historyList.clear();
+    for (const auto& record : m_historyStore.records()) {
+        Entry entry;
+        entry.url = Utf8ToWide(record.url);
+        entry.title = Utf8ToWide(record.title);
+        entry.extra = FormatHistoryTimestamp(record.visitedAt);
+        m_historyList.push_back(entry);
+    }
+}
 
 static constexpr size_t kMaxPersistedTabs = 12;
 static constexpr size_t kMaxPersistedNavEntries = 12;
@@ -2552,11 +2582,10 @@ void MainPage::LoadTabs()
 void MainPage::AddHistory(const std::wstring& url, const std::wstring& title)
 {
     if (url.empty() || url == L"about:home") return;
-    m_historyList.erase(std::remove_if(m_historyList.begin(), m_historyList.end(),
-        [&](const Entry& e) { return e.url == url; }), m_historyList.end());
-    Entry e; e.url = url; e.title = title.empty() ? url : title;
-    m_historyList.insert(m_historyList.begin(), e);
-    if (m_historyList.size() > 300) m_historyList.resize(300);
+    m_historyStore.add(WideToUtf8(url), WideToUtf8(title.empty() ? url : title),
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    RefreshHistoryProjection();
     SaveHistory();
 }
 bool MainPage::IsBookmarked(const std::wstring& url)
@@ -5938,7 +5967,7 @@ void MainPage::OnPrimaryAction(Platform::Object^, RoutedEventArgs^)
         ToggleBookmark();   // 收藏/取消(内部含保存 + 抽屉可见时刷新列表)
         ActionBtn->Content = (!m_currentUrl.empty() && IsBookmarked(m_currentUrl)) ? L8(L"★ 取消收藏", L"★ Remove bookmark") : L8(L"★ 收藏此页", L"★ Bookmark this");
     } else if (m_tab == DrawerTab::History) {
-        m_historyList.clear(); SaveHistory(); RebuildDrawerList();
+        m_historyStore.clear(); RefreshHistoryProjection(); SaveHistory(); RebuildDrawerList();
     } else {
         // 下载:下载当前页地址
         if (!m_currentUrl.empty() && m_currentUrl != L"about:home")
@@ -6011,10 +6040,12 @@ void MainPage::RebuildDrawerList()
     Platform::Agile<MainPage^> self(this);
     bool isDownloads = (m_tab == DrawerTab::Downloads);
     bool isFav = (m_tab == DrawerTab::Favorites);
+    bool isHistory = (m_tab == DrawerTab::History);
     for (size_t i = 0; i < list->size(); ++i) {
         const Entry& e = (*list)[i];
         Platform::String^ titleS = ref new String(e.title.empty() ? e.url.c_str() : e.title.c_str());
-        Platform::String^ subS = ref new String((isDownloads ? (e.extra + L"  ·  " + e.url) : e.url).c_str());
+        Platform::String^ subS = ref new String(((isDownloads || isHistory)
+            ? (e.extra + (e.extra.empty() ? L"" : L"  ·  ") + e.url) : e.url).c_str());
         auto row = MakeRow(titleS, subS, ColorHelper::FromArgb(255, 0xF4, 0xF7, 0xF8));
 
         if (isDownloads) {
@@ -6067,22 +6098,30 @@ void MainPage::RebuildDrawerList()
         });
         DrawerList->Children->Append(btn);
 
-        // 删除按钮(收藏/历史)
-        if (isFav) {
+        // Stable-ID deletion removes only this row, never another same-URL visit.
+        if (isFav || isHistory) {
+            const std::string historyId = isHistory ? m_historyStore.records()[i].id : std::string();
             auto del = ref new Button();
-            del->Content = L8(L"✕ 删除收藏", L"✕ Remove");
+            del->Content = isHistory ? L8(L"✕ 删除此记录", L"✕ Remove entry") : L8(L"✕ 删除收藏", L"✕ Remove");
             del->FontSize = 15;
             del->Background = ref new SolidColorBrush(Colors::Transparent);
             del->Foreground = ref new SolidColorBrush(ColorHelper::FromArgb(255, 0xD9, 0x30, 0x25));
             del->BorderThickness = Thickness(0);
             del->Margin = Thickness(8, -6, 0, 8);
-            del->Click += ref new RoutedEventHandler([self, u](Platform::Object^, RoutedEventArgs^) {
+            del->Click += ref new RoutedEventHandler([self, u, historyId, isHistory](Platform::Object^, RoutedEventArgs^) {
                 MainPage^ s = self.Get(); if (!s) return;
-                const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count();
-                s->m_bookmarkStore.remove(WideToUtf8(u), now);
-                s->RefreshBookmarkProjection();
-                s->SaveBookmarks(); s->RebuildDrawerList();
+                if (isHistory) {
+                    s->m_historyStore.remove(historyId);
+                    s->RefreshHistoryProjection();
+                    s->SaveHistory();
+                } else {
+                    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    s->m_bookmarkStore.remove(WideToUtf8(u), now);
+                    s->RefreshBookmarkProjection();
+                    s->SaveBookmarks();
+                }
+                s->RebuildDrawerList();
             });
             DrawerList->Children->Append(del);
         }
@@ -8115,7 +8154,7 @@ void MainPage::OnSettingsBtn(Platform::Object^ sender, RoutedEventArgs^)
     std::wstring t;
     auto b = dynamic_cast<Button^>(sender);
     if (b) { auto tag = dynamic_cast<Platform::String^>(b->Tag); if (tag) t = std::wstring(tag->Data()); }
-    if (t == L"clearhist") { m_historyList.clear(); SaveHistory(); TitleText->Text = L8(L"历史记录已清除", L"History cleared"); }
+    if (t == L"clearhist") { m_historyStore.clear(); RefreshHistoryProjection(); SaveHistory(); TitleText->Text = L8(L"历史记录已清除", L"History cleared"); }
     else if (t == L"clearfav") {
         m_bookmarkStore.clear(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
