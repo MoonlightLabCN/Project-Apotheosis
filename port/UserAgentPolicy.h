@@ -23,11 +23,6 @@ inline const char* Resolve(const char* custom, bool mobile)
     return mobile ? MobileUserAgent : DesktopUserAgent;
 }
 
-inline const char* Resolve(const std::string& custom, bool mobile)
-{
-    return Resolve(custom.c_str(), mobile);
-}
-
 // The shell's mode button is a mobile/desktop choice, not a custom-UA choice.
 // Toggling it must leave custom mode so the new effective UA really changes.
 inline State Toggle(State state)
